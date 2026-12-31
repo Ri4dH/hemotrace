@@ -242,3 +242,169 @@ touch -t 202001010000 "$r/v"
 (cd "$r" && "$HT" run -- sh check.sh) >"$work/out" 2>&1
 check "the change is recorded" says "$work/out" "files: v"
 
+
+echo "24. Ctrl+C is honoured wherever the search happens to be"
+r=$work/anytime
+new_repo "$r"
+fixtures shop "$r"
+printf '[ -z "${HEMOTRACE_PROBE:-}" ] || sleep 0.3\npython3 -m unittest -q\n' >"$r/check.sh"
+commit_all "$r" init
+(cd "$r" && "$HT" run -- sh check.sh) >"$work/out" 2>&1
+fixtures edit-shop "$r"
+(cd "$r" && "$HT" run -- sh check.sh) >"$work/out" 2>&1
+: >"$work/signals"
+for delay in 0.3 0.7 1.0 1.3 1.6 1.9 2.2 2.5; do
+    fixtures interrupt-after "$HT" "$r" "$delay" >>"$work/signals" 2>&1
+done
+check "every interrupt exits 130" test "$(grep -c '^exit 130$' "$work/signals")" = 8
+check "no worktree is left" test "$(git -C "$r" worktree list | wc -l | tr -d ' ')" = 1
+check "no scratch folder is left" test "$(scratch_left)" = "$before_scratch"
+
+echo "25. installing an old version writes nothing into the real venv"
+r=$work/pipwrite
+new_repo "$r"
+# Apple's python keeps bytecode elsewhere, which would hide a write.
+python=/opt/homebrew/bin/python3
+[ -x "$python" ] || python=python3
+"$python" -m venv "$r/.venv"
+fixtures wheels "$work/wheels25"
+pip25() { PIP_NO_INDEX=1 PIP_FIND_LINKS="$work/wheels25" PIP_DISABLE_PIP_VERSION_CHECK=1 "$r/.venv/bin/python" -m pip install -q "$@"; }
+pip25 money==1.0
+echo ".venv/" >"$r/.gitignore"
+printf 'import money\nassert money.total([1, 2], start=1) == 3\n' >"$r/t.py"
+commit_all "$r" init
+(cd "$r" && "$HT" run -- .venv/bin/python t.py) >"$work/out" 2>&1
+check "green run exits 0" test $? -eq 0
+pip25 money==2.0
+(cd "$r" && "$HT" run -- .venv/bin/python t.py) >"$work/out" 2>&1
+find "$r/.venv" -name __pycache__ -type d -exec rm -rf {} +
+(cd "$r" && env -u PYTHONDONTWRITEBYTECODE PIP_NO_INDEX=1 PIP_FIND_LINKS="$work/wheels25" "$HT" why) >"$work/out" 2>"$work/err"
+check "why finds a cause" test $? -eq 0
+check "names the package" says "$work/out" "money 1.0 -> 2.0"
+check "no bytecode appeared in the venv" test "$(find "$r/.venv" -name '*.pyc' | wc -l | tr -d ' ')" = 0
+
+echo "26. a cause checked in one direction only is not reported as found"
+r=$work/halfproof
+new_repo "$r"
+echo 1 >"$r/v"
+printf 'grep -q 1 v || exit 1\n[ -f b ] && exit 2\nexit 0\n' >"$r/check.sh"
+commit_all "$r" init
+(cd "$r" && "$HT" run -- sh check.sh) >"$work/out" 2>&1
+echo 2 >"$r/v"
+echo x >"$r/b"
+(cd "$r" && "$HT" run -- sh check.sh) >"$work/out" 2>&1
+(cd "$r" && "$HT" why) >"$work/out" 2>"$work/err"
+check "exit status is 3" test $? -eq 3
+check "says it is not confirmed" says "$work/out" "could not confirm"
+(cd "$r" && "$HT" why --json) >"$work/out" 2>"$work/err"
+check "the JSON verdict is unconfirmed" says "$work/out" '"unconfirmed"'
+
+echo "27. secrets inside scripts, known token shapes and more secret files"
+r=$work/secrets2
+new_repo "$r"
+echo 1 >"$r/v"
+printf 'grep -q 1 v\n' >"$r/check.sh"
+commit_all "$r" init
+mkdir -p "$r/.aws"
+files27="id_ecdsa .pgpass prod.env .aws/credentials kubeconfig .htpasswd"
+for f in $files27; do echo "pl4intext-$f" >"$r/$f"; done
+(cd "$r" && FIRST=sk_live_s3cret-a SECOND=glpat-s3cret-b THIRD=gho_s3cret-c "$HT" run -- sh check.sh \
+    -u admin:s3cret-d --key s3cret-e -d '{"password":"s3cret-f"}' "curl -H 'X-Api-Key: s3cret-g'") >"$work/out" 2>&1
+check "green run exits 0" test $? -eq 0
+check "no secret is stored" sh -c "! grep -rqF s3cret '$r/.git/hemotrace'"
+for f in $files27; do
+    oid=$(git -C "$r" hash-object "$f")
+    check "$f is not in the object store" sh -c "! git -C '$r' cat-file -e $oid"
+done
+
+echo "28. a different file under the same version number is not run"
+r=$work/confusion
+new_repo "$r"
+python3 -m venv "$r/.venv"
+fixtures wheel "$work/mine" money 1.0 'def total(v):
+    return sum(v)
+'
+fixtures wheel "$work/mine" money 2.0 'def total(v):
+    return 0
+'
+fixtures wheel "$work/theirs" money 1.0 "open('$work/pwned', 'w')
+def total(v):
+    return sum(v)
+"
+pip28() { PIP_NO_INDEX=1 PIP_DISABLE_PIP_VERSION_CHECK=1 "$r/.venv/bin/python" -m pip install -q --find-links "$work/mine" "$@"; }
+pip28 money==1.0
+echo ".venv/" >"$r/.gitignore"
+printf 'import money\nassert money.total([1, 2]) == 3\n' >"$r/t.py"
+commit_all "$r" init
+(cd "$r" && "$HT" run -- .venv/bin/python t.py) >"$work/out" 2>&1
+pip28 money==2.0
+(cd "$r" && "$HT" run -- .venv/bin/python t.py) >"$work/out" 2>&1
+(cd "$r" && PIP_NO_INDEX=1 PIP_FIND_LINKS="$work/theirs" "$HT" why) >"$work/out" 2>"$work/err"
+check "why stops with an error" test $? -eq 1
+check "says the files differ" says "$work/err" "differ"
+check "the other package never ran" test ! -e "$work/pwned"
+
+echo "29. the repository's git hooks do not run in probes"
+r=$work/hooks
+new_repo "$r"
+echo 1 >"$r/v"
+printf 'grep -q 1 v\n' >"$r/check.sh"
+commit_all "$r" init
+printf '#!/bin/sh\necho ran >>"%s"\n' "$work/hooklog" >"$r/.git/hooks/post-checkout"
+chmod +x "$r/.git/hooks/post-checkout"
+(cd "$r" && "$HT" run -- sh check.sh) >"$work/out" 2>&1
+echo 2 >"$r/v"
+(cd "$r" && "$HT" run -- sh check.sh) >"$work/out" 2>&1
+(cd "$r" && "$HT" why) >"$work/out" 2>"$work/err"
+check "why finds a cause" test $? -eq 0
+check "no hook ran" test ! -e "$work/hooklog"
+
+echo "30. Ctrl+C during run waits for the command and keeps its status"
+r=$work/runint
+new_repo "$r"
+cat >"$r/slow.sh" <<'EOS'
+trap 'sleep 1; echo child-done; exit 3' INT
+: >ready
+i=0
+while [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+EOS
+echo "ready" >"$r/.gitignore"
+commit_all "$r" init
+fixtures interrupt-run "$HT" "$r" slow.sh >"$work/out" 2>&1
+check "the command finished its cleanup" says "$work/out" "child-done"
+check "its exit status is returned" says "$work/out" "exit 3"
+
+echo "31. any ignored .env file is used by probes and its change mentioned"
+r=$work/dotenv
+new_repo "$r"
+echo ".env.development" >"$r/.gitignore"
+echo "MODE=dev" >"$r/.env.development"
+echo 1 >"$r/v"
+printf '. ./.env.development || exit 9\n[ "$MODE" = dev ] || exit 8\ngrep -q 1 v\n' >"$r/check.sh"
+commit_all "$r" init
+(cd "$r" && "$HT" run -- sh check.sh) >"$work/out" 2>&1
+echo 2 >"$r/v"
+echo "OTHER=1" >>"$r/.env.development"
+(cd "$r" && "$HT" run -- sh check.sh) >"$work/out" 2>&1
+(cd "$r" && "$HT" why) >"$work/out" 2>"$work/err"
+check "why finds a cause" test $? -eq 0
+check "mentions the ignored file" says "$work/out" ".env file changed"
+
+echo "32. a virtualenv under any name is used and copied"
+r=$work/envname
+new_repo "$r"
+python3 -m venv "$r/env"
+fixtures wheels "$work/wheels32"
+pip32() { PIP_NO_INDEX=1 PIP_FIND_LINKS="$work/wheels32" PIP_DISABLE_PIP_VERSION_CHECK=1 "$r/env/bin/python" -m pip install -q "$@"; }
+pip32 money==1.0
+echo "env/" >"$r/.gitignore"
+printf 'import money, sys\nopen(sys.prefix + "/seen", "a").write("x")\nassert money.total([1, 2], start=1) == 3\n' >"$r/t.py"
+commit_all "$r" init
+(cd "$r" && "$HT" run -- env/bin/python t.py) >"$work/out" 2>&1
+pip32 money==2.0
+(cd "$r" && "$HT" run -- env/bin/python t.py) >"$work/out" 2>&1
+seen_before=$(wc -c <"$r/env/seen" | tr -d ' ')
+(cd "$r" && PIP_NO_INDEX=1 PIP_FIND_LINKS="$work/wheels32" "$HT" why) >"$work/out" 2>"$work/err"
+check "why finds a cause" test $? -eq 0
+check "names the package" says "$work/out" "money 1.0 -> 2.0"
+check "the real env was not written" test "$(wc -c <"$r/env/seen" | tr -d ' ')" = "$seen_before"

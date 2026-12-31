@@ -107,7 +107,7 @@ fn say_skipped(reason: str) needs { std.sys.Stdio } {
 
 /// `hemotrace run`: the command's exit status is returned unchanged, and a
 /// problem with recording never stops the command.
-pub fn record_run(argv: Vec<str>) -> u64 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+pub fn record_run(argv: Vec<str>) -> u64 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
     let repo: Option<Repo> = .None
     let before: Option<Snapshot> = .None
     // A command that calls hemotrace itself must not overwrite the records
@@ -123,6 +123,9 @@ pub fn record_run(argv: Vec<str>) -> u64 needs { std.sys.Process, std.sys.Env, s
       }
     }
 
+    // Ctrl+C is the command's to answer: wait for it and report its status.
+    let keyboard = watch_keyboard()?
+    defer stop_watching(move keyboard)
     let started = std.sys.Clock.now()
     let code = try {
         pass_through(argv)?
@@ -135,7 +138,7 @@ pub fn record_run(argv: Vec<str>) -> u64 needs { std.sys.Process, std.sys.Env, s
     let took = (std.sys.Clock.now() - started) / 1_000_000
 
     // Ctrl+C says nothing about whether the code works.
-    if code == 130 { return code }
+    if code == 130 || (code != 0 && was_interrupted(keyboard)?) { return code }
     if repo is .Some(home) {
         if before is .Some(start) {
             let snap = start.clone()

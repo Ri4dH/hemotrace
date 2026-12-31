@@ -26,6 +26,40 @@ fn private_files() -> Vec<str> {
     ]
 }
 
+fn is_private(name: str) -> bool {
+    private_files().contains(name) || name.starts_with(".env.") || name.ends_with(".env")
+}
+
+/// The ignored settings files present in `folder`.
+pub fn private_in(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for entry in std.sys.Fs.list(folder)? {
+        if entry.kind != .Dir && is_private(entry.name) { out.push(entry.name.clone()) }
+    }
+    out.sort()
+    out
+}
+
+/// Virtualenvs directly in `folder`, whatever they are called.
+pub fn venvs_in(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for entry in std.sys.Fs.list(folder)? {
+        if entry.kind == .File { continue }
+        if std.sys.Fs.exists(std.path.join(folder, "${entry.name}/pyvenv.cfg"))? { out.push(entry.name.clone()) }
+    }
+    out.sort()
+    out
+}
+
+/// The folders in `folder` that hold installed software.
+fn installed_in(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = installed_folders()
+    for name in venvs_in(folder)? {
+        if !out.contains(name) { out.push(name.clone()) }
+    }
+    out
+}
+
 /// Longest first, so a path is never rewritten through a shorter one inside it.
 pub fn longest_first(move maps: Vec<Remap>) -> Vec<Remap> {
     maps.sort_by { (a: Remap, b: Remap) -> Ordering => b.from.len().cmp(a.from.len()) }

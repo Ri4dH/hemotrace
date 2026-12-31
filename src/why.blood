@@ -51,6 +51,32 @@ fn all_changes(repo: Repo, green: Snapshot, red: Snapshot) -> Vec<Change> needs 
     changes
 }
 
+/// Runs the experiments and writes what they showed into `report`.
+fn search(repo: Repo, argv: Vec<str>, good: Snapshot, bad: Snapshot, move changes: Vec<Change>, match_text: str, culprits: Vec<Culprit>, mut report: Report, hold: std.sys.SignalWatcher) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, Trouble } {
+    let total = changes.len()
+    let bench = open_bench(repo, argv, good, bad, move changes)?
+    let scratch = bench.scratch.clone()
+    defer close_bench(repo.root, scratch)
+    stop_if_interrupted(hold)?
+    provide { Lab.Worktree(move bench, hold) } {
+        let found = investigate(total, match_text, bad.code)?
+        report.verdict = verdict_word(found.verdict)
+        // Naming a cause takes both directions.
+        if found.verdict == .Found && !found.confirmed { report.verdict = "unconfirmed" }
+        report.runs = found.trials
+        report.confirmed = found.confirmed
+        report.unclear = found.unclear
+        report.output = tail_of(found.detail, 12)
+        for cause in found.causes {
+            let named: Vec<Culprit> = []
+            for id in cause {
+                named.push(culprits[id].clone())
+            }
+            report.causes.push(move named)
+        }
+    }
+}
+
 /// Searches the differences between the last pass and the last failure.
 pub fn explain(repo: Repo, record: Record, match_text: str) -> Report needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, Trouble } {
     let green = record.green.clone()
@@ -90,25 +116,20 @@ pub fn explain(repo: Repo, record: Record, match_text: str) -> Report needs { st
     // Held for the whole search, so an interrupt never skips the cleanup.
     let hold = watch_interrupts()?
     defer stop_watching(move hold)
-    let bench = open_bench(repo, record.argv, good, bad, move changes)?
-    let scratch = bench.scratch.clone()
-    defer close_bench(repo.root, scratch)
-    if was_interrupted(hold)? { fail interrupted() }
-    provide { Lab.Worktree(move bench) } {
-        let found = investigate(total, match_text, bad.code)?
-        report.verdict = verdict_word(found.verdict)
-        report.runs = found.trials
-        report.confirmed = found.confirmed
-        report.unclear = found.unclear
-        report.output = tail_of(found.detail, 12)
-        for cause in found.causes {
-            let named: Vec<Culprit> = []
-            for id in cause {
-                named.push(culprits[id].clone())
-            }
-            report.causes.push(move named)
+    try {
+        search(repo, record.argv, good, bad, move changes, match_text, culprits, mut report, hold)?
+    } catch {
+        // Ctrl+C also reaches git and cp, whose failure is then beside the point.
+        Trouble { message, exit } => {
+            stop_if_interrupted(hold)?
+            fail Trouble { message: message.clone(), exit: exit }
+        }
+        std.sys.IoError { path, kind } => {
+            stop_if_interrupted(hold)?
+            fail std.sys.IoError { path: path.clone(), kind: kind }
         }
     }
+    stop_if_interrupted(hold)?
     if snapshot_tree(repo)? != before {
         report.notes.push("files in your checkout changed during the search: a probe may have written there through a path it holds, or you did")
     }

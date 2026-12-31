@@ -129,7 +129,10 @@ fn probe_env(bench: Bench, picked: Vec<u64>, watcher: std.sys.SignalWatcher) -> 
         if want is .Some(version) {
             let have = version_of(bench.installed, bench.changes[i].name)
             if have != .Some(version.clone()) {
-                search.push(overlay(bench.python, cache, bench.changes[i].name, version, watcher)?)
+                let name = bench.changes[i].name.clone()
+                let known = if picked.contains(i) { bench.installed } else { bench.green_dists }
+                let digest = digest_of(known, name, version)
+                search.push(overlay(bench.python, cache, name, version, digest, watcher)?)
             }
         }
     }
@@ -148,15 +151,13 @@ fn probe_env(bench: Bench, picked: Vec<u64>, watcher: std.sys.SignalWatcher) -> 
     out
 }
 
-fn run_probe(bench: Bench, picked: Vec<u64>) -> Trial needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Signals } fails { std.sys.IoError, Trouble } {
-    // Opened first, so that Ctrl+C during the setup below is seen too.
-    let watcher = watch_interrupts()?
-    defer stop_watching(move watcher)
+fn run_probe(bench: Bench, picked: Vec<u64>, hold: std.sys.SignalWatcher) -> Trial needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Signals } fails { std.sys.IoError, Trouble } {
+    stop_if_interrupted(hold)?
     reset(bench)?
     if apply_files(bench, picked)? is .Some(reason) {
         return Trial { code: 1, blocked: true, output: reason.clone() }
     }
-    let env = probe_env(bench, picked, watcher)?
+    let env = probe_env(bench, picked, hold)?
     let argv: Vec<str> = []
     for word in bench.argv {
         argv.push(relocate(word, bench.maps))
@@ -164,7 +165,7 @@ fn run_probe(bench: Bench, picked: Vec<u64>) -> Trial needs { std.sys.Process, s
     let dir = std.path.join(bench.tree_dir, bench.prefix)
     std.sys.Fs.make_dir_all(dir)?
     try {
-        let ran = run_stoppable(argv, dir, .Some(move env), bench.timeout_ns, watcher)?
+        let ran = run_stoppable(argv, dir, .Some(move env), bench.timeout_ns, hold)?
         let output = ran.out.clone()
         output.push(ran.err)
         Trial { code: ran.code, timed_out: ran.timed_out, output: output }
@@ -177,8 +178,8 @@ fn run_probe(bench: Bench, picked: Vec<u64>) -> Trial needs { std.sys.Process, s
 }
 
 /// The real lab: experiments run in a scratch git worktree.
-pub layer Lab.Worktree(move bench: Bench): Lab needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Signals } {
+pub layer Lab.Worktree(move bench: Bench, hold: std.sys.SignalWatcher): Lab needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Signals } {
     fn trial(picked: Vec<u64>) -> Trial fails { std.sys.IoError, Trouble } {
-        run_probe(bench, picked)?
+        run_probe(bench, picked, hold)?
     }
 }

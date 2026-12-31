@@ -60,6 +60,16 @@ pub fn was_interrupted(watcher: std.sys.SignalWatcher) -> bool needs { std.sys.S
     std.sys.Signals.try_recv(watcher)?.is_some()
 }
 
+pub fn stop_if_interrupted(watcher: std.sys.SignalWatcher) needs { std.sys.Signals } fails { std.sys.IoError, Trouble } {
+    if was_interrupted(watcher)? { fail interrupted() }
+}
+
+/// Holds the keyboard's signals, which the command in front gets as well.
+pub fn watch_keyboard() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { std.sys.IoError } {
+    let wanted: Vec<std.sys.Signal> = [.Int, .Quit]
+    std.sys.Signals.open(wanted)?
+}
+
 /// Like `capture`, in a process group of its own that an interrupt kills.
 pub fn run_stoppable(argv: Vec<str>, cwd: str, move env: Option<Vec<str>>, timeout_ns: u64, watcher: std.sys.SignalWatcher) -> Ran needs { std.sys.Process, std.sys.Signals } fails { std.sys.IoError, Trouble } {
     let cmd = command_of(argv, cwd, move env)
@@ -97,6 +107,8 @@ pub fn run_stoppable(argv: Vec<str>, cwd: str, move env: Option<Vec<str>>, timeo
         fail error.clone()
     }
     let out = child.close()?
+    // One that arrived as the child was ending would otherwise be lost.
+    stop_if_interrupted(watcher)?
     Ran {
         code: exit_number(out.status),
         out: out.stdout.clone(),
@@ -127,6 +139,9 @@ fn git_argv(dir: str, args: Vec<str>) -> Vec<str> {
     argv.push("--literal-pathspecs")
     argv.push("-c")
     argv.push("core.quotePath=false")
+    // The user's hooks are for the user's checkouts, not for probes.
+    argv.push("-c")
+    argv.push("core.hooksPath=/dev/null")
     for arg in args {
         argv.push(arg.clone())
     }

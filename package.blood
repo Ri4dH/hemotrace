@@ -2,4 +2,5 @@ Package {
     name: "hemotrace"
     version: "0.1.0"
     entry: "hemotrace.main"
+    toolchain: "0.0.27"
 }

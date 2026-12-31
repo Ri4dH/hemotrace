@@ -17,7 +17,9 @@ fn unrecorded() -> Vec<str> {
         "id_rsa*", "id_ed25519*", ".envrc", ".npmrc", ".netrc", ".pypirc",
         ".git-credentials", "credentials.json", "service-account*.json",
         "secrets.json", "secrets.yml", "secrets.yaml", "secrets.toml",
-        "*.tfvars", "*.tfvars.json",
+        "*.tfvars", "*.tfvars.json", "*.env", "id_ecdsa*", "id_dsa*",
+        ".pgpass", ".htpasswd", "kubeconfig", "**/.aws/credentials",
+        "**/.docker/config.json", "**/.kube/config",
     ]
 }
 
@@ -34,6 +36,13 @@ pub fn find_repo() -> Repo needs { std.sys.Process, std.sys.Env } fails { std.sy
         prefix: lines[1].clone(),
         state: std.path.join(lines[2], "hemotrace"),
     }
+}
+
+/// The repository root and, when the command ran below it, that folder.
+pub fn bases_of(repo: Repo) -> Vec<str> {
+    let out: Vec<str> = [""]
+    if !repo.prefix.is_empty() { out.push(repo.prefix.clone()) }
+    out
 }
 
 /// Records the working files as a git tree, using a private index so that the
@@ -61,7 +70,13 @@ pub fn snapshot_tree(repo: Repo) -> str needs { std.sys.Process, std.sys.Env, st
     git_with(repo.root, update, env)?
 
     let list: Vec<str> = ["ls-files", "-o", "-z", "--exclude-standard"]
-    for pattern in unrecorded() {
+    let skipped = unrecorded()
+    for base in bases_of(repo) {
+        for name in venvs_in(std.path.join(repo.root, base))? {
+            skipped.push("/$base$name/")
+        }
+    }
+    for pattern in skipped {
         list.push("-x")
         list.push(pattern.clone())
     }

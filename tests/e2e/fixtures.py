@@ -97,7 +97,41 @@ def interrupt(binary, repo, probe):
     print("exit %s" % (128 - code if isinstance(code, int) and code < 0 else code))
 
 
+def exit_word(why):
+    try:
+        code = why.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        why.kill()
+        return "hung"
+    return 128 - code if code < 0 else code
+
+
+def interrupt_after(binary, repo, delay):
+    """Sends SIGINT to `why` alone, wherever in its search it happens to be."""
+    why = subprocess.Popen(
+        [binary, "why"], cwd=repo,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    time.sleep(float(delay))
+    why.send_signal(signal.SIGINT)
+    print("exit %s" % exit_word(why))
+
+
+def interrupt_run(binary, repo, script):
+    """Presses Ctrl+C during `run`, once the command has made `ready`."""
+    run = subprocess.Popen(
+        [binary, "run", "--", "sh", script], cwd=repo, start_new_session=True,
+    )
+    for _ in range(300):
+        if os.path.exists(os.path.join(repo, "ready")):
+            break
+        time.sleep(0.1)
+    os.killpg(run.pid, signal.SIGINT)
+    print("exit %s" % exit_word(run), flush=True)
+
+
 if __name__ == "__main__":
     command, args = sys.argv[1], sys.argv[2:]
-    actions = {"shop": shop, "edit-shop": edit_shop, "wheels": wheels, "interrupt": interrupt}
+    actions = {"shop": shop, "edit-shop": edit_shop, "wheels": wheels, "interrupt": interrupt,
+               "interrupt-after": interrupt_after, "interrupt-run": interrupt_run, "wheel": wheel}
     actions[command](*args)

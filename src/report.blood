@@ -19,7 +19,7 @@ pub struct Culprit {
 /// The answer of `hemotrace why`, also printed with `--json`.
 @derive(std.Json)
 pub struct Report {
-    /// "found", "nothing", "not-reproduced", "not-captured" or "flaky".
+    /// "found", "unconfirmed", "nothing", "not-reproduced", "not-captured" or "flaky".
     verdict: str,
     command: str,
     runs: u64,
@@ -125,7 +125,13 @@ fn describe(mut out: str, culprit: Culprit) {
 
 fn found_text(mut out: str, report: Report) {
     let several = report.causes.len() > 1
-    let title = if several { "found separate causes" } else { "found the cause" }
+    let title = if !report.confirmed {
+        "found a suspect, but could not confirm it"
+    } else if several {
+        "found separate causes"
+    } else {
+        "found the cause"
+    }
     out.push("hemotrace: $title (${report.runs} runs, ${report.changes} changes searched)\n")
     for i in 0..report.causes.len() {
         out.push("\n")
@@ -148,14 +154,14 @@ fn found_text(mut out: str, report: Report) {
         let them = if several { "them" } else { "it" }
         out.push("With everything else applied and $them left out, it passes.\n")
     } else {
-        out.push("Could not confirm that leaving it out fixes the failure: that combination did not run cleanly.\n")
+        out.push("Leaving it out did not run cleanly, so it may be only part of the story.\n")
     }
 }
 
 /// The report as text for a terminal.
 pub fn render(report: Report) -> str {
     let out = ""
-    if report.verdict == "found" {
+    if report.verdict == "found" || report.verdict == "unconfirmed" {
         found_text(mut out, report)
     } else if report.verdict == "nothing" {
         out.push("hemotrace: nothing recorded differs between the last pass and the failure.\n")

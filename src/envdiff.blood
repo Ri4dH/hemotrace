@@ -39,7 +39,11 @@ fn has_login_url(value: str) -> bool {
 
 /// Values that are secrets whatever they are called.
 pub fn secret_value(value: str) -> bool {
-    let prefixes: Vec<str> = ["sk-", "ghp_", "github_pat_", "AKIA", "xox", "eyJ"]
+    let prefixes: Vec<str> = [
+        "sk-", "sk_live_", "sk_test_", "rk_live_", "ghp_", "gho_", "ghs_",
+        "ghu_", "ghr_", "github_pat_", "glpat-", "npm_", "AKIA", "ASIA",
+        "AIza", "hf_", "shpat_", "dop_v1_", "xox", "eyJ",
+    ]
     for prefix in prefixes {
         if value.starts_with(prefix) { return true }
     }

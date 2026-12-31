@@ -8,13 +8,17 @@ pub struct Dist {
     /// Installed from a local path or URL, or in place. An index may hold
     /// something else under that name, so it is never fetched from one.
     local: bool,
+    /// Hash of the installed files' own hashes, or "" when unknown.
+    digest: str,
 }
 
 /// Lists what the interpreter would import, first match on `sys.path` winning.
 fn listing_script() -> str {
-    r#"import importlib.metadata as m
+    r#"import hashlib, sys
+import importlib.metadata as m
+found = m.distributions(path=[sys.argv[1]]) if len(sys.argv) > 1 else m.distributions()
 seen = set()
-for d in m.distributions():
+for d in found:
     name = (d.metadata["Name"] or "").lower().replace("_", "-").replace(".", "-")
     if not name or name in seen:
         continue
@@ -27,6 +31,18 @@ for d in m.distributions():
             mark = " local"
     except Exception:
         mark = " local"
+    try:
+        # Scripts, bytecode and installer notes differ from one install to another.
+        files = sorted(
+            line.rsplit(",", 1)[0]
+            for line in (d.read_text("RECORD") or "").splitlines()
+            if line and not line.startswith(("..", "/", "bin/"))
+            and ".dist-info/" not in line and ".pyc," not in line
+        )
+        if files:
+            mark += " #" + hashlib.sha256(chr(10).join(files).encode()).hexdigest()[:32]
+    except Exception:
+        pass
     print(name + "==" + d.version + mark)
 "#
 }
@@ -53,10 +69,15 @@ pub fn parse_listing(text: str) -> Vec<Dist> {
         let words = line.trim().split(" ")
         let parts = words[0].split("==")
         if parts.len() != 2 || !safe_word(parts[0]) || !safe_word(parts[1]) { continue }
+        let digest = ""
+        for word in words {
+            if word.starts_with("#") { digest = word[1..word.len()].clone() }
+        }
         out.push(Dist {
             name: parts[0].clone(),
             version: parts[1].clone(),
-            local: words.len() > 1,
+            local: words.contains("local"),
+            digest: digest,
         })
     }
     out.sort_by { (a: Dist, b: Dist) -> Ordering => a.name.cmp(b.name) }
@@ -68,6 +89,14 @@ pub fn version_of(dists: Vec<Dist>, name: str) -> Option<str> {
         if dist.name == name { return .Some(dist.version.clone()) }
     }
     .None
+}
+
+/// The digest recorded for `name` at `version`, or "".
+pub fn digest_of(dists: Vec<Dist>, name: str, version: str) -> str {
+    for dist in dists {
+        if dist.name == name && dist.version == version { return dist.digest.clone() }
+    }
+    ""
 }
 
 fn is_local(dists: Vec<Dist>, name: str) -> bool {
@@ -125,8 +154,22 @@ fn looks_python(root: str, argv: Vec<str>) -> bool needs { std.sys.Fs } fails { 
     false
 }
 
+/// The interpreter of the virtualenv the command itself names, or "".
+fn named_python(dir: str, program: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parts = program.split("/")
+    let count = parts.len()
+    if count < 3 || parts[count - 2] != "bin" { return "" }
+    let tail = "/bin/${parts[count - 1]}"
+    let venv = program[0..program.len() - tail.len()].clone()
+    let full = if venv.starts_with("/") { venv } else { std.path.join(dir, venv) }
+    if !std.sys.Fs.exists(std.path.join(full, "pyvenv.cfg"))? { return "" }
+    std.path.join(full, "bin/python")
+}
+
 /// The interpreter whose packages matter for this command, or "" for none.
 pub fn python_for(root: str, dir: str, argv: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let named = named_python(dir, argv[0])?
+    if !named.is_empty() { return named }
     if std.sys.Env.var("VIRTUAL_ENV") is .Some(venv) {
         return std.path.join(venv, "bin/python")
     }
@@ -138,8 +181,10 @@ pub fn python_for(root: str, dir: str, argv: Vec<str>) -> str needs { std.sys.En
     ""
 }
 
-pub fn list_dists(python: str) -> Vec<Dist> needs { std.sys.Process } fails { std.sys.IoError, Trouble } {
-    let argv: Vec<str> = [python.clone(), "-c", listing_script()]
+/// `-B` keeps the interpreter from writing bytecode into the user's install.
+fn listing(python: str, at: str) -> Vec<Dist> needs { std.sys.Process } fails { std.sys.IoError, Trouble } {
+    let argv: Vec<str> = [python.clone(), "-B", "-c", listing_script()]
+    if !at.is_empty() { argv.push(at.clone()) }
     // Run from "/" so that no file in the project can shadow a standard module.
     let ran = capture(argv, "/", .None, 60_000_000_000)?
     if ran.code != 0 {
@@ -148,8 +193,14 @@ pub fn list_dists(python: str) -> Vec<Dist> needs { std.sys.Process } fails { st
     parse_listing(ran.out)
 }
 
+pub fn list_dists(python: str) -> Vec<Dist> needs { std.sys.Process } fails { std.sys.IoError, Trouble } {
+    listing(python, "")?
+}
+
 /// A directory holding only `name` at `version`, installed once into `cache`.
-pub fn overlay(python: str, cache: str, name: str, version: str, watcher: std.sys.SignalWatcher) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Signals } fails { std.sys.IoError, Trouble } {
+/// Only a wheel is taken, so nothing runs while installing, and its files must
+/// match `digest`: another index may hold something else under the same name.
+pub fn overlay(python: str, cache: str, name: str, version: str, digest: str, watcher: std.sys.SignalWatcher) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Signals } fails { std.sys.IoError, Trouble } {
     if !safe_word(name) || !safe_word(version) {
         fail Trouble { message: "refusing to install an oddly named package" }
     }
@@ -158,14 +209,18 @@ pub fn overlay(python: str, cache: str, name: str, version: str, watcher: std.sy
     std.sys.Fs.make_dir_all(cache)?
     let requirement = "$name==$version"
     let argv: Vec<str> = [
-        python.clone(), "-m", "pip", "install", "--quiet",
-        "--no-deps", "--disable-pip-version-check", "--target",
-        target.clone(), requirement.clone(),
+        python.clone(), "-B", "-m", "pip", "install", "--quiet",
+        "--no-deps", "--disable-pip-version-check", "--only-binary=:all:",
+        "--target", target.clone(), requirement.clone(),
     ]
     let ran = run_stoppable(argv, cache, .None, 600_000_000_000, watcher)?
     if ran.code != 0 {
         let _ = try std.sys.Fs.remove_tree(target)
         fail Trouble { message: "pip could not install $requirement: ${ran.err.trim()}" }
+    }
+    if !digest.is_empty() && digest_of(listing(python, target)?, name, version) != digest {
+        let _ = try std.sys.Fs.remove_tree(target)
+        fail Trouble { message: "the files pip fetched for $requirement differ from the ones that were installed, so they were not run; check which package index pip is using" }
     }
     target
 }

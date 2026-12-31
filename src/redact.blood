@@ -15,13 +15,39 @@ fn announces_secret(name: str) -> bool {
     false
 }
 
+/// Whether the word after `flag` is a secret.
+fn takes_secret(flag: str, value: str) -> bool {
+    if announces_secret(flag) || flag == "--key" { return true }
+    // `-u name:password`
+    (flag == "-u" || flag == "--user") && value.contains(":")
+}
+
+/// A key such as `"password":` inside JSON or a dictionary.
+fn has_quoted_key(word: str) -> bool {
+    for quote in ["\"", "'"] {
+        let pieces = word.split(quote)
+        for i in 1..pieces.len() {
+            if pieces[i].trim().starts_with(":") && announces_secret(pieces[i - 1]) { return true }
+        }
+    }
+    false
+}
+
+/// A header name with nothing after it, such as `'X-Api-Key:`.
+fn opens_header(token: str) -> bool {
+    if !token.ends_with(":") { return false }
+    announces_secret(token[0..token.len() - 1].clone())
+}
+
 /// The word as it may be stored, when it holds a secret on its own.
 fn hidden_word(word: str) -> Option<str> {
     let lower = std.text.ascii_lower_str(word)
     if lower.contains("bearer ") || lower.contains("authorization:") { return .Some("***") }
-    if secret_value(word) { return .Some("***") }
+    if secret_value(word) || has_quoted_key(word) { return .Some("***") }
     let header = word.split(":")
-    if header.len() > 1 && header[1].starts_with(" ") && !header[0].contains(" ") && announces_secret(header[0]) {
+    let spaced = header.len() > 1 && header[1].starts_with(" ")
+    let joined = header.len() > 1 && !header[1].is_empty() && header[0].contains("-")
+    if (spaced || joined) && !header[0].contains(" ") && announces_secret(header[0]) {
         return .Some("***")
     }
     let parts = word.split("=")
@@ -29,7 +55,7 @@ fn hidden_word(word: str) -> Option<str> {
         let name = parts[0].clone()
         let value = word[name.len() + 1..word.len()].clone()
         let secret = if name.starts_with("-") {
-            announces_secret(name) || secret_value(value)
+            takes_secret(name, value) || secret_value(value)
         } else {
             is_secret(name, value)
         }
@@ -44,7 +70,8 @@ fn hides_inside(word: str) -> bool {
     if tokens.len() < 2 { return false }
     for i in 0..tokens.len() {
         if hidden_word(tokens[i]).is_some() { return true }
-        if i > 0 && tokens[i - 1].starts_with("-") && announces_secret(tokens[i - 1]) { return true }
+        if i > 0 && tokens[i - 1].starts_with("-") && takes_secret(tokens[i - 1], tokens[i]) { return true }
+        if i + 1 < tokens.len() && opens_header(tokens[i]) { return true }
     }
     false
 }
@@ -55,7 +82,7 @@ pub fn redact_argv(argv: Vec<str>) -> Vec<str> {
     for i in 0..argv.len() {
         let word = argv[i].clone()
         let flagged = i > 0 && argv[i - 1].starts_with("-") && !argv[i - 1].contains("=")
-            && !argv[i - 1].contains(" ") && announces_secret(argv[i - 1])
+            && !argv[i - 1].contains(" ") && takes_secret(argv[i - 1], word)
         if flagged && !word.starts_with("-") {
             out.push("***")
         } else if hides_inside(word) {

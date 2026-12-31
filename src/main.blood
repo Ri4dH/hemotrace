@@ -111,7 +111,7 @@ fn dispatch(args: Vec<str>) -> u64 needs { std.sys.Process, std.sys.Env, std.sys
     if verb == "run" {
         let chosen = options(args)?
         if chosen.command.is_empty() { fail Trouble { message: "run needs a command" } }
-        return record_run(chosen.command)
+        return record_run(chosen.command)?
     }
     if verb == "why" { return why_command(options(args)?)? }
     if verb == "log" { return log_command(options(args)?.json)? }
