@@ -52,7 +52,8 @@ That output is from `sh examples/demo.sh`, with the progress lines removed.
 
 You need git and [Blood](https://github.com/anomalyco/blood) (macOS 15+ on Apple
 silicon, or Linux with Clang 16+). The project pins Blood 0.0.27, which `blood`
-offers to download if you have another version.
+offers to download if you have another version. CI runs every test on Ubuntu
+(x86-64) and macOS (Apple silicon).
 
 ```sh
 curl -fsSL https://blood-lang.org/install.sh | sh
