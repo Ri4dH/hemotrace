@@ -1,0 +1,127 @@
+namespace hemotrace
+
+pub struct Repo {
+    root: str,
+    /// Where the command was started, relative to the root ("" or "api/").
+    prefix: str,
+    /// Where hemotrace keeps its records, inside the git directory.
+    state: str,
+}
+
+/// Untracked paths that never enter a snapshot: folders that are rebuilt or
+/// installed, and files that commonly hold secrets.
+fn unrecorded() -> Vec<str> {
+    [
+        ".venv", "venv", "node_modules", "__pycache__", "*.pyc",
+        ".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.keystore", "*.jks",
+        "id_rsa*", "id_ed25519*", ".envrc", ".npmrc", ".netrc", ".pypirc",
+        ".git-credentials", "credentials.json", "service-account*.json",
+        "secrets.json", "secrets.yml", "secrets.yaml", "secrets.toml",
+        "*.tfvars", "*.tfvars.json",
+    ]
+}
+
+pub fn find_repo() -> Repo needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, Trouble } {
+    let args: Vec<str> = [
+        "rev-parse", "--show-toplevel", "--show-prefix",
+        "--path-format=absolute", "--git-common-dir",
+    ]
+    let out = git("", args)?
+    let lines = out.split("\n")
+    if lines.len() < 3 { fail Trouble { message: "this is not a git working tree" } }
+    Repo {
+        root: lines[0].clone(),
+        prefix: lines[1].clone(),
+        state: std.path.join(lines[2], "hemotrace"),
+    }
+}
+
+/// Records the working files as a git tree, using a private index so that the
+/// user's index, HEAD, branches and stash stay as they were.
+pub fn snapshot_tree(repo: Repo) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, Trouble } {
+    if !std.sys.Fs.exists(repo.state)? {
+        std.sys.Fs.create_dir_mode(repo.state, 0o700)?
+    }
+    let ask: Vec<str> = ["rev-parse", "--path-format=absolute", "--git-path", "index"]
+    let real = git(repo.root, ask)?.trim().clone()
+    let pid = std.sys.Process.pid()
+    let private = std.path.join(repo.state, "index-$pid")
+    // Starting from the real index spares re-hashing unchanged files.
+    // The copy keeps the original's time: git compares it with each file's time
+    // to decide which ones it must read again.
+    defer discard(private)
+    if std.sys.Fs.exists(real)? {
+        let copy: Vec<str> = ["cp", "-p", real.clone(), private.clone()]
+        let ran = capture(copy, "/", .None, 0)?
+        if ran.code != 0 { fail Trouble { message: "could not copy the git index: ${ran.err.trim()}" } }
+    }
+    let env: Vec<(str, str)> = [("GIT_INDEX_FILE", private.clone())]
+
+    let update: Vec<str> = ["add", "-u"]
+    git_with(repo.root, update, env)?
+
+    let list: Vec<str> = ["ls-files", "-o", "-z", "--exclude-standard"]
+    for pattern in unrecorded() {
+        list.push("-x")
+        list.push(pattern.clone())
+    }
+    let untracked = git_with(repo.root, list, env)?.split("\0")
+    let batch: Vec<str> = ["add", "--"]
+    for path in untracked {
+        // A trailing slash marks a nested repository, which is left out.
+        if path.is_empty() || path.ends_with("/") { continue }
+        batch.push(path.clone())
+        if batch.len() >= 202 {
+            git_with(repo.root, batch, env)?
+            batch = ["add", "--"]
+        }
+    }
+    if batch.len() > 2 { git_with(repo.root, batch, env)? }
+
+    let write: Vec<str> = ["write-tree"]
+    git_with(repo.root, write, env)?.trim().clone()
+}
+
+/// Removes a scratch file if it is there.
+pub fn discard(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// Keeps a tree alive under `refs/hemotrace/`. An ordinary `git push` leaves
+/// these refs behind; `git push --mirror` sends them.
+pub fn keep_tree(repo: Repo, name: str, tree: str) needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, Trouble } {
+    let args: Vec<str> = ["update-ref", "refs/hemotrace/$name", tree.clone()]
+    let _ = git(repo.root, args)?
+}
+
+/// The files, environment and packages as they are now.
+pub fn take_snapshot(repo: Repo, argv: Vec<str>) -> Snapshot needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, Trouble } {
+    let tree = snapshot_tree(repo)?
+    let dir = std.path.join(repo.root, repo.prefix)
+    let python = python_for(repo.root, dir, argv)?
+    let dists: Vec<Dist> = []
+    if !python.is_empty() {
+        try {
+            dists = list_dists(python)?
+        } catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("hemotrace: could not run $python; packages are not recorded"),
+            Trouble { message } => std.sys.Stdio.eprintln("hemotrace: $message; packages are not recorded"),
+        }
+    }
+    if dists.is_empty() { python = "" }
+    Snapshot {
+        tree: tree,
+        env: record_env(std.sys.Env.vars()),
+        dists: dists,
+        stamps: dotenv_stamps(repo)?,
+        python: python,
+        alias: logical_root(repo),
+        at_ms: now_ms(),
+        took_ms: 0,
+        code: 0,
+    }
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns.to_u64() / 1_000_000
+}

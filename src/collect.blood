@@ -1,0 +1,64 @@
+namespace hemotrace
+
+fn file_change(path: str, status: str) -> Change {
+    let before: Option<str> = if status == "A" { .None } else { .Some("file") }
+    let after: Option<str> = if status == "D" { .None } else { .Some("file") }
+    Change { kind: .File, name: path.clone(), before: before, after: after }
+}
+
+fn diff_args(green: str, red: str, path: str) -> Vec<str> {
+    [
+        "diff", "--no-color", "--no-ext-diff", "--no-textconv",
+        "--no-renames", "--binary", "--full-index", "-U1",
+        "--src-prefix=a/", "--dst-prefix=b/",
+        green.clone(), red.clone(), "--", path.clone(),
+    ]
+}
+
+/// One change per hunk for edited text files, one per file for everything else.
+pub fn code_changes(root: str, green: str, red: str) -> Vec<Change> needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, Trouble } {
+    let names: Vec<str> = [
+        "diff", "--name-status", "--no-renames", "-z",
+        green.clone(), red.clone(),
+    ]
+    let words = git(root, names)?.split("\0")
+    let out: Vec<Change> = []
+    loop (i: u64 = 0) {
+        if i + 1 >= words.len() { break }
+        let status = words[i].clone()
+        let path = words[i + 1].clone()
+        if status != "M" {
+            out.push(file_change(path, status))
+            continue(i + 2)
+        }
+        let text = git_text(root, diff_args(green, red, path))?.unwrap_or("")
+        let file = parse_file_diff(text)
+        // A mode change or a binary file cannot be split into hunks.
+        if file.hunks.is_empty() || file.header.contains("old mode") {
+            out.push(file_change(path, status))
+        } else {
+            for hunk in file.hunks {
+                out.push(Change {
+                    kind: .Code,
+                    name: path.clone(),
+                    header: file.header.clone(),
+                    hunk: .Some(hunk.clone()),
+                })
+            }
+        }
+        continue(i + 2)
+    }
+    out
+}
+
+pub fn changed_paths(root: str, green: str, red: str) -> Vec<str> needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, Trouble } {
+    let args: Vec<str> = [
+        "diff", "--name-only", "--no-renames", "-z",
+        green.clone(), red.clone(),
+    ]
+    let out: Vec<str> = []
+    for path in git(root, args)?.split("\0") {
+        if !path.is_empty() { out.push(path.clone()) }
+    }
+    out
+}

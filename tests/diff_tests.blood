@@ -1,0 +1,56 @@
+namespace hemotrace
+
+fn sample() -> str {
+    "diff --git a/f b/f\nindex 1111111..2222222 100644\n--- a/f\n+++ b/f\n@@ -2 +2,3 @@ fn a\n-two\n+TWO\n+extra\n+more\n@@ -10 +12 @@\n-ten\n+TEN\n"
+}
+
+test "splits a file diff into header and hunks" {
+    let file = parse_file_diff(sample())
+    assert file.header == "diff --git a/f b/f\nindex 1111111..2222222 100644\n--- a/f\n+++ b/f\n"
+    assert file.hunks.len() == 2
+    assert file.hunks[0].old_start == 2
+    assert file.hunks[0].old_len == 1
+    assert file.hunks[0].new_len == 3
+    assert file.hunks[0].tail == " fn a"
+    assert file.hunks[1].body == "-ten\n+TEN\n"
+}
+
+test "all hunks rebuild the original patch" {
+    let file = parse_file_diff(sample())
+    let patch = build_patch(file.header, file.hunks)
+    assert patch == "diff --git a/f b/f\nindex 1111111..2222222 100644\n--- a/f\n+++ b/f\n@@ -2,1 +2,3 @@ fn a\n-two\n+TWO\n+extra\n+more\n@@ -10,1 +12,1 @@\n-ten\n+TEN\n"
+}
+
+test "leaving out an earlier hunk moves the later one back" {
+    let file = parse_file_diff(sample())
+    let only: Vec<Hunk> = [file.hunks[1].clone()]
+    let patch = build_patch(file.header, only)
+    assert patch.contains("@@ -10,1 +10,1 @@\n")
+}
+
+test "pure insertions and deletions keep their positions" {
+    let text = "--- a/f\n+++ b/f\n@@ -0,0 +1,2 @@\n+a\n+b\n@@ -7,2 +8,0 @@\n-c\n-d\n"
+    let file = parse_file_diff(text)
+    let both = build_patch(file.header, file.hunks)
+    assert both.contains("@@ -0,0 +1,2 @@\n")
+    assert both.contains("@@ -7,2 +8,0 @@\n")
+    let second: Vec<Hunk> = [file.hunks[1].clone()]
+    assert build_patch(file.header, second).contains("@@ -7,2 +6,0 @@\n")
+}
+
+test "keeps a missing final newline marker" {
+    let text = "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+b\n\\ No newline at end of file\n"
+    let file = parse_file_diff(text)
+    assert file.hunks[0].body == "-a\n\\ No newline at end of file\n+b\n\\ No newline at end of file\n"
+}
+
+test "points at the first changed line and shows what changed" {
+    let file = parse_file_diff("--- a/f\n+++ b/f\n@@ -3,3 +3,3 @@\n keep\n-old\n+new\n keep\n")
+    assert file.hunks[0].line() == 4
+    assert file.hunks[0].changed_lines() == ["-old", "+new"]
+}
+
+test "a binary diff has no hunks" {
+    let file = parse_file_diff("diff --git a/i b/i\nindex 1..2 100644\nGIT binary patch\nliteral 3\nabc\n")
+    assert file.hunks.len() == 0
+}

@@ -1,0 +1,27 @@
+namespace hemotrace
+
+/// Anything that stops hemotrace and is worth telling the user.
+@derive(Show)
+pub struct Trouble {
+    message: str,
+    /// The status hemotrace exits with.
+    exit: u64 = 1,
+}
+
+/// What one experiment meant for the search.
+@derive(Copy, Eq, Show)
+pub enum Outcome { Pass, Fail, Unresolved }
+
+/// What one experiment did.
+pub struct Trial {
+    code: u64,
+    timed_out: bool = false,
+    /// The picked changes could not be applied to the green state.
+    blocked: bool = false,
+    output: str,
+}
+
+/// Runs the command in a copy of the green state with only `picked` changes applied.
+pub service Lab {
+    fn trial(picked: Vec<u64>) -> Trial fails { std.sys.IoError, Trouble }
+}

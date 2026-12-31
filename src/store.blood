@@ -1,0 +1,135 @@
+namespace hemotrace
+
+/// The state of the project at one run of a command.
+@derive(std.Json)
+pub struct Snapshot {
+    /// The git tree of the working files.
+    tree: str,
+    env: Vec<EnvVar>,
+    dists: Vec<Dist>,
+    /// Size and time of ignored `.env` files.
+    stamps: Vec<str>,
+    /// The interpreter the packages were read from, or "".
+    python: str,
+    at_ms: u64,
+    took_ms: u64,
+    code: u64,
+    /// The repository as the shell spelled it, when that differs, or "".
+    alias: str,
+}
+
+/// The last passing and failing runs of one command in one folder.
+@derive(std.Json)
+pub struct Record {
+    cwd: str,
+    /// Secrets in the command are replaced before it is stored.
+    argv: Vec<str>,
+    redacted: bool,
+    green: Option<Snapshot>,
+    red: Option<Snapshot>,
+}
+
+@derive(std.Json)
+pub struct LogEntry {
+    at_ms: u64,
+    code: u64,
+    command: str,
+    prefix: str,
+}
+
+const LOG_LIMIT: u64 = 200
+
+/// FNV-1a over the folder and the arguments, as 16 hex digits.
+pub fn command_key(prefix: str, argv: Vec<str>) -> str {
+    let text = prefix.clone()
+    for arg in argv {
+        text.push("\x1f")
+        text.push(arg)
+    }
+    let hash: u64 = 14695981039346656037
+    for i in 0..text.len() {
+        hash = fnv_step(hash, text.byte(i).to_u64())
+    }
+    let digits = "0123456789abcdef"
+    let out = ""
+    let rest = hash
+    for _i in 0..16 {
+        let top = rest / 1152921504606846976
+        out.push(digits[top..top + 1])
+        rest = shift_nibble(rest)
+    }
+    out
+}
+
+@overflow(wrap)
+fn fnv_step(hash: u64, byte: u64) -> u64 {
+    let mixed = hash + byte - 2 * (hash % 256 & byte)
+    mixed * 1099511628211
+}
+
+@overflow(wrap)
+fn shift_nibble(value: u64) -> u64 {
+    value * 16
+}
+
+pub fn record_path(state: str, key: str) -> str {
+    std.path.join(state, "cmd-$key.json")
+}
+
+/// Writes a file only its owner can read, replacing the old one in one step.
+pub fn write_private(dir: str, path: str, text: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? {
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+    }
+    let pid = std.sys.Process.pid()
+    let fresh = "$path.new-$pid"
+    let file = std.path.OsPath.from_str(fresh)
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(file, std.sys.OpenHow.Truncate, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write_all(fd, bytes.view_of())?
+    std.sys.Fs.rename(fresh, path)?
+}
+
+pub fn read_or_none(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(path)? { return .None }
+    .Some(std.sys.Fs.read_text(path)?)
+}
+
+pub fn load_record(state: str, key: str) -> Option<Record> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let found = read_or_none(record_path(state, key))?
+    if found is .Some(text) {
+        let record: Record = std.json.decode(text)?
+        return .Some(move record)
+    }
+    .None
+}
+
+pub fn save_record(state: str, key: str, record: Record) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    write_private(state, record_path(state, key), std.json.encode(record))?
+}
+
+pub fn read_log(state: str) -> Vec<LogEntry> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let out: Vec<LogEntry> = []
+    let found = read_or_none(std.path.join(state, "log.jsonl"))?
+    if found is .Some(text) {
+        for line in text.split("\n") {
+            if line.is_empty() { continue }
+            let entry: LogEntry = std.json.decode(line)?
+            out.push(move entry)
+        }
+    }
+    out
+}
+
+pub fn append_log(state: str, move entry: LogEntry) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let entries = read_log(state)?
+    entries.push(move entry)
+    let skip: u64 = if entries.len() > LOG_LIMIT { entries.len() - LOG_LIMIT } else { 0 }
+    let text = ""
+    for i in skip..entries.len() {
+        text.push(std.json.encode(entries[i]))
+        text.push("\n")
+    }
+    write_private(state, std.path.join(state, "log.jsonl"), text)?
+}

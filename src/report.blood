@@ -1,0 +1,183 @@
+namespace hemotrace
+
+/// One change named as part of a cause.
+@derive(std.Json)
+pub struct Culprit {
+    /// "code", "file", "env" or "package".
+    kind: str,
+    name: str,
+    /// Line in the failing version, for code.
+    line: u64,
+    before: Option<str>,
+    after: Option<str>,
+    /// Removed and added lines, for code.
+    lines: Vec<str>,
+    /// The new value exists but was not recorded.
+    secret: bool,
+}
+
+/// The answer of `hemotrace why`, also printed with `--json`.
+@derive(std.Json)
+pub struct Report {
+    /// "found", "nothing", "not-reproduced", "not-captured" or "flaky".
+    verdict: str,
+    command: str,
+    runs: u64,
+    changes: u64,
+    /// Without the causes the command passed.
+    confirmed: bool,
+    /// Combinations that could not be judged.
+    unclear: u64,
+    causes: Vec<Vec<Culprit>>,
+    notes: Vec<str>,
+    output: str,
+}
+
+pub fn culprit_of(change: Change) -> Culprit {
+    let out = Culprit {
+        kind: "file",
+        name: change.name.clone(),
+        line: 0,
+        before: change.before.clone(),
+        after: change.after.clone(),
+        lines: [],
+        secret: change.secret,
+    }
+    match change.kind {
+        .Code => {
+            out.kind = "code"
+            if change.hunk is .Some(hunk) {
+                out.line = hunk.line()
+                out.lines = hunk.changed_lines()
+            }
+        }
+        .File => (),
+        .Env => out.kind = "env",
+        .Package => out.kind = "package",
+    }
+    out
+}
+
+pub fn verdict_word(verdict: Verdict) -> str {
+    match verdict {
+        .Found => "found",
+        .Nothing => "nothing",
+        .NotReproduced => "not-reproduced",
+        .NotCaptured => "not-captured",
+        .Flaky => "flaky",
+    }
+}
+
+/// The last `count` lines of `text`.
+pub fn tail_of(text: str, count: u64) -> str {
+    let lines = text.trim().split("\n")
+    let skip: u64 = if lines.len() > count { lines.len() - count } else { 0 }
+    let out = ""
+    for i in skip..lines.len() {
+        if i > skip { out.push("\n") }
+        out.push(lines[i])
+    }
+    out
+}
+
+fn shortened(text: str) -> str {
+    if text.len() <= 60 { return text.clone() }
+    let cut = text.floor_char_boundary(57)
+    let out = text[0..cut].clone()
+    out.push("...")
+    out
+}
+
+fn value_words(value: Option<str>, secret: bool) -> str {
+    match value {
+        .Some(text) => "\"${shortened(text)}\"",
+        .None => if secret { "(value not recorded)" } else { "(unset)" },
+    }
+}
+
+fn describe(mut out: str, culprit: Culprit) {
+    if culprit.kind == "code" {
+        out.push("  code     ${culprit.name}:${culprit.line}\n")
+        for i in 0..culprit.lines.len() {
+            if i == 8 {
+                out.push("             ...\n")
+                break
+            }
+            out.push("             ${shortened(culprit.lines[i])}\n")
+        }
+    } else if culprit.kind == "file" {
+        let what = if culprit.before.is_none() {
+            "added"
+        } else if culprit.after.is_none() {
+            "deleted"
+        } else {
+            "changed"
+        }
+        out.push("  file     ${culprit.name} $what\n")
+    } else if culprit.kind == "env" {
+        out.push("  env      ${culprit.name}: ${value_words(culprit.before, false)} -> ${value_words(culprit.after, culprit.secret)}\n")
+    } else {
+        let before = culprit.before.clone().unwrap_or("(none)")
+        let after = culprit.after.clone().unwrap_or("(removed)")
+        out.push("  package  ${culprit.name} $before -> $after\n")
+    }
+}
+
+fn found_text(mut out: str, report: Report) {
+    let several = report.causes.len() > 1
+    let title = if several { "found separate causes" } else { "found the cause" }
+    out.push("hemotrace: $title (${report.runs} runs, ${report.changes} changes searched)\n")
+    for i in 0..report.causes.len() {
+        out.push("\n")
+        if several { out.push("cause ${i + 1}\n") }
+        if report.causes[i].len() > 1 {
+            let how = if report.unclear == 0 { "these fail only together:" } else { "these could not be separated:" }
+            out.push("$how\n")
+        }
+        for culprit in report.causes[i] {
+            describe(mut out, culprit)
+        }
+    }
+    if report.unclear > 0 {
+        out.push("\n${report.unclear} combination(s) could not be judged (build errors or timeouts),\n")
+        out.push("so a cause may hold more than it needs to.\n")
+    }
+    let it = if several { "each" } else { "this" }
+    out.push("\nWith only $it applied to the last passing state, the command fails.\n")
+    if report.confirmed {
+        let them = if several { "them" } else { "it" }
+        out.push("With everything else applied and $them left out, it passes.\n")
+    } else {
+        out.push("Could not confirm that leaving it out fixes the failure: that combination did not run cleanly.\n")
+    }
+}
+
+/// The report as text for a terminal.
+pub fn render(report: Report) -> str {
+    let out = ""
+    if report.verdict == "found" {
+        found_text(mut out, report)
+    } else if report.verdict == "nothing" {
+        out.push("hemotrace: nothing recorded differs between the last pass and the failure.\n")
+        out.push("Look at the time, the network, data outside the repository, ignored files, or flakiness.\n")
+    } else if report.verdict == "not-reproduced" {
+        out.push("hemotrace: the failure did not reproduce in a clean copy, so no culprit is named.\n")
+        out.push("It passed there or ended differently: it may be flaky, or depend on ignored files.\n")
+    } else if report.verdict == "not-captured" {
+        out.push("hemotrace: the last passing state fails now too, so the cause was not recorded.\n")
+        out.push("Look at the time, the network, data outside the repository, or ignored files.\n")
+    } else {
+        out.push("hemotrace: the same changes gave different results, so no culprit is named.\n")
+        out.push("The command looks flaky.\n")
+    }
+    if !report.notes.is_empty() {
+        out.push("\n")
+        for note in report.notes {
+            out.push("note: $note\n")
+        }
+    }
+    if !report.output.is_empty() {
+        out.push("\nlast lines of that run:\n${report.output}\n")
+    }
+    out
+}

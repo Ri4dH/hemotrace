@@ -1,0 +1,120 @@
+namespace hemotrace
+
+/// One `@@` block of a unified diff.
+pub struct Hunk {
+    old_start: u64,
+    old_len: u64,
+    new_start: u64,
+    new_len: u64,
+    /// Text after the closing `@@`.
+    tail: str,
+    /// The ` `, `-`, `+` and `\` lines, each ending in a newline.
+    body: str,
+}
+
+/// The diff of a single file.
+pub struct FileDiff {
+    header: str,
+    hunks: Vec<Hunk>,
+}
+
+fn number(text: str) -> u64 {
+    std.num.parse_u64(text) ?? 0
+}
+
+/// Reads `-12,3` or `+7` into a start and a length.
+fn range(text: str) -> (u64, u64) {
+    let fields = text.split(",")
+    let start = fields[0].clone()
+    let digits = start[1..start.len()].clone()
+    let length: u64 = if fields.len() > 1 { number(fields[1].clone()) } else { 1 }
+    (number(digits), length)
+}
+
+fn hunk_header(line: str) -> Hunk {
+    let fields = line.split(" ")
+    let old = range(fields[1].clone())
+    let new = range(fields[2].clone())
+    let mark: u64 = 0
+    mark = line.find_from("@@", 2) catch { NotFound { .. } => line.len() }
+    let after = if mark + 2 <= line.len() { line[mark + 2..line.len()].clone() } else { "" }
+    Hunk {
+        old_start: old.0,
+        old_len: old.1,
+        new_start: new.0,
+        new_len: new.1,
+        tail: after,
+        body: "",
+    }
+}
+
+/// Splits one file's diff into its header and hunks.
+pub fn parse_file_diff(text: str) -> FileDiff {
+    let file = FileDiff { header: "", hunks: [] }
+    let lines = text.split("\n")
+    let count = lines.len()
+    for i in 0..count {
+        // The piece after the final newline is not a line.
+        if i + 1 == count && lines[i].is_empty() { break }
+        if lines[i].starts_with("@@ ") {
+            file.hunks.push(hunk_header(lines[i].clone()))
+        } else if file.hunks.is_empty() {
+            file.header.push(lines[i])
+            file.header.push("\n")
+        } else {
+            let last = file.hunks.len() - 1
+            file.hunks[last].body.push(lines[i])
+            file.hunks[last].body.push("\n")
+        }
+    }
+    file
+}
+
+/// Line in the changed file where this hunk's first change sits.
+pub fn Hunk.line(hunk: Hunk) -> u64 {
+    let line = hunk.new_start
+    for text in hunk.body.split("\n") {
+        if !text.starts_with(" ") { break }
+        line += 1
+    }
+    line
+}
+
+/// The added and removed lines.
+pub fn Hunk.changed_lines(hunk: Hunk) -> Vec<str> {
+    let out: Vec<str> = []
+    for text in hunk.body.split("\n") {
+        if text.starts_with("-") || text.starts_with("+") { out.push(text.clone()) }
+    }
+    out
+}
+
+fn push_range(mut out: str, sign: str, start: u64, length: u64) {
+    out.push(sign)
+    std.text.push_u64(mut out, start)
+    out.push(",")
+    std.text.push_u64(mut out, length)
+}
+
+/// A patch holding only `hunks`, which must be in file order. Positions are
+/// recomputed so that hunks which were left out do not shift the others.
+pub fn build_patch(header: str, hunks: Vec<Hunk>) -> str {
+    let out = header.clone()
+    let shift: i64 = 0
+    for hunk in hunks {
+        // A range of length 0 names the line before it.
+        let old_first = if hunk.old_len == 0 { hunk.old_start + 1 } else { hunk.old_start }
+        let new_first = (old_first.to_i64() + shift).to_u64()
+        let new_start = if hunk.new_len == 0 { new_first - 1 } else { new_first }
+        out.push("@@ ")
+        push_range(mut out, "-", hunk.old_start, hunk.old_len)
+        out.push(" ")
+        push_range(mut out, "+", new_start, hunk.new_len)
+        out.push(" @@")
+        out.push(hunk.tail)
+        out.push("\n")
+        out.push(hunk.body)
+        shift += hunk.new_len.to_i64() - hunk.old_len.to_i64()
+    }
+    out
+}

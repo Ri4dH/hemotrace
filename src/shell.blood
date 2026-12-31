@@ -1,0 +1,167 @@
+namespace hemotrace
+
+/// A finished command with its output.
+pub struct Ran {
+    code: u64,
+    out: str,
+    err: str,
+    timed_out: bool,
+}
+
+pub fn exit_number(status: std.sys.Exit) -> u64 {
+    match status {
+        .Code { code } => code.to_u64(),
+        .Signal { number } => 128 + number.to_u64(),
+        .Unknown => 1,
+    }
+}
+
+/// A command built from words. No shell ever re-reads them.
+fn command_of(argv: Vec<str>, cwd: str, move env: Option<Vec<str>>) -> std.sys.Command {
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() {
+        cmd.args.push(argv[i].clone())
+    }
+    cmd.cwd = cwd.clone()
+    cmd.env = env
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd
+}
+
+/// Runs `argv` and captures both streams.
+pub fn capture(argv: Vec<str>, cwd: str, move env: Option<Vec<str>>, timeout_ns: u64) -> Ran needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = command_of(argv, cwd, move env)
+    cmd.timeout_ns = timeout_ns
+    let out = std.sys.Process.run_status(cmd)?
+    Ran {
+        code: exit_number(out.status),
+        out: out.stdout.clone(),
+        err: out.stderr.clone(),
+        timed_out: out.timed_out,
+    }
+}
+
+/// Holds Ctrl+C, `kill` and a closed terminal until the caller has cleaned up.
+pub fn watch_interrupts() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { std.sys.IoError } {
+    let wanted: Vec<std.sys.Signal> = [.Int, .Term, .Hup]
+    std.sys.Signals.open(wanted)?
+}
+
+pub fn stop_watching(move watcher: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let _ = try std.sys.Signals.close(move watcher)
+}
+
+pub fn interrupted() -> Trouble {
+    Trouble { message: "interrupted; the scratch copy was removed", exit: 130 }
+}
+
+pub fn was_interrupted(watcher: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } fails { std.sys.IoError } {
+    std.sys.Signals.try_recv(watcher)?.is_some()
+}
+
+/// Like `capture`, in a process group of its own that an interrupt kills.
+pub fn run_stoppable(argv: Vec<str>, cwd: str, move env: Option<Vec<str>>, timeout_ns: u64, watcher: std.sys.SignalWatcher) -> Ran needs { std.sys.Process, std.sys.Signals } fails { std.sys.IoError, Trouble } {
+    let cmd = command_of(argv, cwd, move env)
+    cmd.timeout_ns = timeout_ns
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts)?
+    let stopped = false
+    let broke: Option<std.sys.IoError> = .None
+    loop {
+        try {
+            if was_interrupted(watcher)? {
+                stopped = true
+            } else if child.wait_within(100_000_000)?.is_some() {
+                break
+            }
+        } catch {
+            std.sys.IoError { path, kind } => broke = .Some(std.sys.IoError { path: path.clone(), kind: kind }),
+        }
+        if stopped || broke.is_some() { break }
+    }
+    // Abort kills the whole group, grandchildren included.
+    if stopped {
+        child.abort()
+        fail interrupted()
+    }
+    if broke is .Some(error) {
+        child.abort()
+        fail error.clone()
+    }
+    let out = child.close()?
+    Ran {
+        code: exit_number(out.status),
+        out: out.stdout.clone(),
+        err: out.stderr.clone(),
+        timed_out: out.timed_out,
+    }
+}
+
+/// The user's environment without the variables that redirect git, plus `extra`.
+fn git_env(extra: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for entry in std.sys.Env.vars() {
+        if entry.0.starts_with("GIT_") { continue }
+        out.push("${entry.0}=${entry.1}")
+    }
+    for entry in extra {
+        out.push("${entry.0}=${entry.1}")
+    }
+    out
+}
+
+fn git_argv(dir: str, args: Vec<str>) -> Vec<str> {
+    let argv: Vec<str> = ["git"]
+    if !dir.is_empty() {
+        argv.push("-C")
+        argv.push(dir.clone())
+    }
+    argv.push("--literal-pathspecs")
+    argv.push("-c")
+    argv.push("core.quotePath=false")
+    for arg in args {
+        argv.push(arg.clone())
+    }
+    argv
+}
+
+fn git_failed(args: Vec<str>, message: str) -> Trouble {
+    let what = if args.is_empty() { "" } else { args[0].clone() }
+    Trouble { message: "git $what failed: ${message.trim()}" }
+}
+
+/// Runs git in `dir` ("" for here) with extra variables, returning its output.
+pub fn git_with(dir: str, args: Vec<str>, extra: Vec<(str, str)>) -> str needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, Trouble } {
+    let env = git_env(extra)
+    let ran = capture(git_argv(dir, args), "", .Some(move env), 0)?
+    if ran.code != 0 { fail git_failed(args, ran.err) }
+    ran.out.clone()
+}
+
+pub fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, Trouble } {
+    let none: Vec<(str, str)> = []
+    git_with(dir, args, none)?
+}
+
+/// Like `git`, but `.None` when the output is not UTF-8.
+pub fn git_text(dir: str, args: Vec<str>) -> Option<str> needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, Trouble } {
+    let none: Vec<(str, str)> = []
+    let env = git_env(none)
+    let cmd = command_of(git_argv(dir, args), "", .Some(move env))
+    let out = std.sys.run_bytes(cmd, 0)?
+    if exit_number(out.status) != 0 || out.truncated { fail git_failed(args, "no usable output") }
+    try {
+        let text = std.text.from_utf8_slice(out.stdout.view_of())?
+        .Some(move text)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}

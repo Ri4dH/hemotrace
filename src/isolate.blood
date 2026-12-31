@@ -1,0 +1,162 @@
+namespace hemotrace
+
+/// A path of the user's and what stands in for it inside an experiment.
+pub struct Remap {
+    from: str,
+    to: str,
+}
+
+/// A private copy of an installed folder. Commands may write into it freely.
+pub struct FolderCopy {
+    source: str,
+    copy: str,
+    /// Touched once the copy is ready; anything newer was changed by a probe.
+    marker: str,
+}
+
+fn installed_folders() -> Vec<str> {
+    [".venv", "venv", "node_modules", "vendor"]
+}
+
+/// Ignored settings and secrets files that a command may need to run.
+fn private_files() -> Vec<str> {
+    [
+        ".env", ".env.local", ".env.test", ".envrc", ".npmrc", "credentials.json",
+        "secrets.json", "secrets.yml", "secrets.yaml", "secrets.toml",
+    ]
+}
+
+/// Longest first, so a path is never rewritten through a shorter one inside it.
+pub fn longest_first(move maps: Vec<Remap>) -> Vec<Remap> {
+    maps.sort_by { (a: Remap, b: Remap) -> Ordering => b.from.len().cmp(a.from.len()) }
+    maps
+}
+
+/// A byte that would make the path before it a different, longer name.
+fn continues_name(text: str) -> bool {
+    if text.is_empty() { return false }
+    let b = text.byte(0)
+    let lower = b >= 97u8 && b <= 122u8
+    let upper = b >= 65u8 && b <= 90u8
+    let digit = b >= 48u8 && b <= 57u8
+    let joint = b == 46u8 || b == 95u8 || b == 45u8
+    lower || upper || digit || joint
+}
+
+/// `text` with every mapped path replaced, wherever it stands as a whole path.
+pub fn relocate(text: str, maps: Vec<Remap>) -> str {
+    let out = text.clone()
+    for map in maps {
+        if map.from.len() < 2 || !out.contains(map.from) { continue }
+        let parts = out.split(map.from)
+        let next = parts[0].clone()
+        for i in 1..parts.len() {
+            // An empty piece between two matches is followed by the next path.
+            let longer = continues_name(parts[i])
+            next.push(if longer { map.from } else { map.to })
+            next.push(parts[i])
+        }
+        out = next
+    }
+    out
+}
+
+fn run_tool(argv: Vec<str>) -> Ran needs { std.sys.Process } fails { std.sys.IoError } {
+    capture(argv, "/", .None, 0)?
+}
+
+fn lines_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        if !line.is_empty() { out.push(line.clone()) }
+    }
+    out
+}
+
+/// Cloning is nearly free where the filesystem supports it.
+fn copy_tree(source: str, copy: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, Trouble } {
+    let clone: Vec<str> = ["cp", "-Rpc", source.clone(), copy.clone()]
+    if run_tool(clone)?.code == 0 { return }
+    let _ = try std.sys.Fs.remove_tree(copy)
+    let plain: Vec<str> = ["cp", "-Rp", source.clone(), copy.clone()]
+    let ran = run_tool(plain)?
+    if ran.code != 0 { fail Trouble { message: "could not copy $source: ${ran.err.trim()}" } }
+}
+
+/// Symlinks that lead back to the user's folders are pointed at the copies.
+fn retarget_links(copy: str, maps: Vec<Remap>) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let find: Vec<str> = ["find", copy.clone(), "-type", "l"]
+    for link in lines_of(run_tool(find)?.out) {
+        let target = std.sys.Fs.read_link(link)?
+        let moved = relocate(target, maps)
+        if moved != target {
+            std.sys.Fs.remove(link)?
+            std.sys.Fs.symlink(moved, link)?
+        }
+    }
+}
+
+/// The file's text, or `.None` for one that is not UTF-8.
+pub fn read_if_text(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        .Some(move text)
+    } catch {
+        std.Malformed { .. } => .None,
+        _ => ?,
+    }
+}
+
+/// Scripts, `.pth` files and the like name their own folder or the project.
+fn rewrite_files(copy: str, maps: Vec<Remap>) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let find: Vec<str> = ["find", copy.clone(), "-type", "f", "-exec", "grep", "-lIF"]
+    for map in maps {
+        find.push("-e")
+        find.push(map.from.clone())
+    }
+    find.push("{}")
+    find.push("+")
+    for path in lines_of(run_tool(find)?.out) {
+        if read_if_text(path)? is .Some(text) {
+            let moved = relocate(text, maps)
+            if moved != text { std.sys.write_text(path, moved)? }
+        }
+    }
+}
+
+/// Makes the copy, or makes it again.
+pub fn make_copy(folder: FolderCopy, maps: Vec<Remap>) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, Trouble } {
+    let _ = try std.sys.Fs.remove_tree(folder.copy)
+    copy_tree(folder.source, folder.copy)?
+    retarget_links(folder.copy, maps)?
+    rewrite_files(folder.copy, maps)?
+    std.sys.write_text(folder.marker, "")?
+}
+
+/// Whether a probe wrote into the copy since it was made.
+pub fn was_written(folder: FolderCopy) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let find: Vec<str> = ["find", folder.copy.clone(), "-newer", folder.marker.clone(), "-print", "-quit"]
+    let ran = run_tool(find)?
+    ran.code != 0 || !ran.out.is_empty()
+}
+
+/// The repository root as the shell spells it, when a symlink makes that differ
+/// from git's answer. "" when they agree.
+pub fn logical_root(repo: Repo) -> str needs { std.sys.Env, std.sys.Fs } {
+    let shell = std.sys.Env.var("PWD").unwrap_or("")
+    let here = std.path.join(repo.root, repo.prefix)
+    if shell.is_empty() { return "" }
+    let real = try std.sys.Fs.resolve(shell)
+    let wanted = try std.sys.Fs.resolve(here)
+    if !real.is_ok() || real.unwrap_or("") != wanted.unwrap_or("?") { return "" }
+    let tail = if repo.prefix.ends_with("/") { repo.prefix[0..repo.prefix.len() - 1].clone() } else { repo.prefix.clone() }
+    let logical = if tail.is_empty() {
+        shell.clone()
+    } else if shell.ends_with("/$tail") {
+        shell[0..shell.len() - tail.len() - 1].clone()
+    } else {
+        ""
+    }
+    if logical == repo.root { return "" }
+    logical
+}

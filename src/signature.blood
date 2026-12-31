@@ -1,0 +1,63 @@
+namespace hemotrace
+
+fn is_error_type(word: str) -> bool {
+    if !word.ends_with("Error") && !word.ends_with("Exception") { return false }
+    for i in 0..word.len() {
+        let b = word.byte(i)
+        let lower = b >= 97u8 && b <= 122u8
+        let upper = b >= 65u8 && b <= 90u8
+        let digit = b >= 48u8 && b <= 57u8
+        let joint = b == 46u8 || b == 95u8
+        let fine = lower || upper || digit || joint
+        if !fine { return false }
+    }
+    true
+}
+
+/// The failing test or error type a line of output names, if it names one.
+fn mark_of(line: str) -> Option<str> {
+    let text = line.trim().clone()
+    // unittest
+    if (text.starts_with("FAIL: ") || text.starts_with("ERROR: ")) && text.ends_with(")") {
+        return .Some(text)
+    }
+    // pytest
+    if (text.starts_with("FAILED ") || text.starts_with("ERROR ")) && text.contains("::") {
+        return .Some(text.split(" - ")[0].clone())
+    }
+    // Go
+    if text.starts_with("--- FAIL: ") { return .Some(text.split(" (")[0].clone()) }
+    // Cargo
+    if text.starts_with("test ") && text.ends_with(" ... FAILED") { return .Some(text) }
+    // Jest
+    if text.starts_with("● ") { return .Some(text) }
+    if text.contains("panicked at") || text.starts_with("panic: ") { return .Some("panic") }
+    let bare = if text.starts_with("E ") { text[2..text.len()].trim().clone() } else { text.clone() }
+    let word = bare.split(":")[0].clone()
+    if is_error_type(word) { return .Some(word) }
+    .None
+}
+
+/// Everything in `output` that says what failed.
+pub fn failure_marks(output: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in output.split("\n") {
+        if mark_of(line) is .Some(mark) {
+            if !out.contains(mark) { out.push(mark.clone()) }
+        }
+    }
+    out
+}
+
+/// Whether `probe` shows nothing but failures that `red` also shows. Part of the
+/// changes may cause part of the failures, never different ones.
+pub fn same_failure(probe: str, red: str) -> bool {
+    let wanted = failure_marks(red)
+    let seen = failure_marks(probe)
+    if wanted.is_empty() { return seen.is_empty() }
+    if seen.is_empty() { return false }
+    for mark in seen {
+        if !wanted.contains(mark) { return false }
+    }
+    true
+}

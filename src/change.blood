@@ -1,0 +1,20 @@
+namespace hemotrace
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Code, File, Env, Package }
+
+/// One difference between the green state and the red state.
+pub struct Change {
+    kind: Kind,
+    /// A path, a variable name or a package name.
+    name: str,
+    /// The green value. `.None` means it did not exist.
+    before: Option<str> = .None,
+    /// The red value. `.None` means it no longer exists.
+    after: Option<str> = .None,
+    /// For `Code`: the file's diff header and the one hunk.
+    header: str = "",
+    hunk: Option<Hunk> = .None,
+    /// The red value is not stored; it comes from the current environment.
+    secret: bool = false,
+}

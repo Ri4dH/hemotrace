@@ -1,0 +1,237 @@
+namespace hemotrace
+
+/// How an investigation ended.
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    /// The causes were isolated.
+    Found,
+    /// Nothing recorded differs between the green and red states.
+    Nothing,
+    /// The red state passed in a clean copy.
+    NotReproduced,
+    /// The green state failed in a clean copy, so the cause was not recorded.
+    NotCaptured,
+    /// The same state gave different results.
+    Flaky,
+}
+
+pub struct Investigation {
+    verdict: Verdict,
+    /// Each entry is a smallest set of changes that makes the command fail.
+    causes: Vec<Vec<u64>> = [],
+    trials: u64 = 0,
+    /// Without the causes the command passed.
+    confirmed: bool = false,
+    /// Combinations that neither passed nor failed the same way.
+    unclear: u64 = 0,
+    /// Output of the experiment that stopped the search, if one did.
+    detail: str = "",
+}
+
+/// Output that means a change was only half applied, not that it is the cause.
+fn breakage_markers() -> Vec<str> {
+    [
+        "SyntaxError", "IndentationError", "ModuleNotFoundError",
+        "ImportError", "NameError", "ReferenceError",
+        "error[E", "cannot find", "undefined reference",
+        "error TS", "undefined:", "[check] rejected",
+    ]
+}
+
+/// Judges a trial against `red`, the trial of the whole failing state.
+pub fn classify(trial: Trial, red: Trial, match_text: str) -> Outcome {
+    if trial.blocked { return .Unresolved }
+    if trial.code == 0 && !trial.timed_out { return .Pass }
+    if !match_text.is_empty() {
+        return if trial.output.contains(match_text) { .Fail } else { .Unresolved }
+    }
+    if trial.timed_out != red.timed_out || trial.code != red.code { return .Unresolved }
+    for marker in breakage_markers() {
+        if trial.output.contains(marker) && !red.output.contains(marker) { return .Unresolved }
+    }
+    if !same_failure(trial.output, red.output) { return .Unresolved }
+    .Fail
+}
+
+struct Search {
+    seen: Map<str, Outcome>,
+    runs: u64,
+    unclear: u64,
+    match_text: str,
+    red: Trial,
+}
+
+fn key_of(picked: Vec<u64>) -> str {
+    let key = ""
+    for id in picked {
+        std.text.push_u64(mut key, id)
+        key.push(",")
+    }
+    key
+}
+
+fn word(outcome: Outcome) -> str {
+    match outcome {
+        .Pass => "pass",
+        .Fail => "fail",
+        .Unresolved => "unclear",
+    }
+}
+
+fn run_trial(mut search: Search, picked: Vec<u64>) -> Trial needs { Lab, std.sys.Stdio } fails { std.sys.IoError, Trouble } {
+    search.runs += 1
+    let trial = Lab.trial(picked)?
+    say_run(search.runs, picked.len(), trial.code)
+    trial
+}
+
+fn say_run(number: u64, applied: u64, code: u64) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("  run $number: $applied change(s) applied, exit $code")
+}
+
+/// The memoised outcome of applying `picked`.
+fn outcome_of(mut search: Search, picked: Vec<u64>) -> Outcome needs { Lab, std.sys.Stdio } fails { std.sys.IoError, Trouble } {
+    let key = key_of(picked)
+    if search.seen.lookup(key) is .Some(known) { return known }
+    let trial = run_trial(mut search, picked)?
+    let outcome = classify(trial, search.red, search.match_text)
+    if outcome == .Unresolved { search.unclear += 1 }
+    search.seen.insert(key, outcome)
+    outcome
+}
+
+fn chunk(items: Vec<u64>, index: u64, count: u64) -> Vec<u64> {
+    let from = index * items.len() / count
+    let to = (index + 1) * items.len() / count
+    let out: Vec<u64> = []
+    for i in from..to { out.push(items[i]) }
+    out
+}
+
+fn without(items: Vec<u64>, drop: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in items {
+        if !drop.contains(id) { out.push(id) }
+    }
+    out
+}
+
+/// Zeller's ddmin. `items` must fail and the empty set must pass.
+fn ddmin(mut search: Search, move items: Vec<u64>) -> Vec<u64> needs { Lab, std.sys.Stdio } fails { std.sys.IoError, Trouble } {
+    let current = items
+    let parts: u64 = 2
+    while current.len() >= 2 {
+        let next: Option<Vec<u64>> = .None
+        let next_parts: u64 = 2
+        for i in 0..parts {
+            let piece = chunk(current, i, parts)
+            if outcome_of(mut search, piece)? == .Fail {
+                next = .Some(move piece)
+                break
+            }
+        }
+        if next.is_none() && parts > 2 {
+            for i in 0..parts {
+                let rest = without(current, chunk(current, i, parts))
+                if outcome_of(mut search, rest)? == .Fail {
+                    next = .Some(move rest)
+                    next_parts = parts - 1
+                    break
+                }
+            }
+        }
+        match move next {
+            .Some(smaller) => {
+                current = smaller
+                parts = std.num.min(next_parts, current.len())
+            }
+            .None => {
+                if parts >= current.len() { break }
+                parts = std.num.min(current.len(), parts * 2)
+            }
+        }
+    }
+    current
+}
+
+fn everything(total: u64) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for i in 0..total { all.push(i) }
+    all
+}
+
+/// Finds which of `total` changes turned the command red. `expected` is the
+/// exit status of the run the user made.
+pub fn investigate(total: u64, match_text: str, expected: u64) -> Investigation needs { Lab, std.sys.Stdio } fails { std.sys.IoError, Trouble } {
+    if total == 0 { return Investigation { verdict: .Nothing } }
+    let all = everything(total)
+
+    std.sys.Stdio.eprintln("checking that the failing state still fails")
+    let first = Lab.trial(all)?
+    if first.blocked {
+        fail Trouble { message: "could not rebuild the failing state: ${first.output.trim()}" }
+    }
+    say_run(1, total, first.code)
+    // Another kind of failure in the copy is not the one to explain.
+    if first.timed_out || first.code != expected {
+        let detail = "exit ${first.code} in the copy, exit $expected when you ran it\n${first.output}"
+        return Investigation { verdict: .NotReproduced, trials: 1, detail: detail }
+    }
+    let second = Lab.trial(all)?
+    say_run(2, total, second.code)
+    if classify(second, first, match_text) != .Fail {
+        // Without the text in the first run, this is reported just below.
+        if match_text.is_empty() || second.code != first.code {
+            return Investigation { verdict: .Flaky, trials: 2 }
+        }
+    }
+    if !match_text.is_empty() && !first.output.contains(match_text) {
+        fail Trouble { message: "the failing run's output does not contain \"$match_text\"" }
+    }
+    let search = Search {
+        seen: Map.new<str, Outcome>(),
+        runs: 2,
+        unclear: 0,
+        match_text: match_text.clone(),
+        red: move first,
+    }
+
+    std.sys.Stdio.eprintln("checking that the last passing state still passes")
+    let green: Vec<u64> = []
+    let base = run_trial(mut search, green)?
+    if classify(base, search.red, match_text) != .Pass {
+        return Investigation { verdict: .NotCaptured, trials: search.runs, detail: base.output.clone() }
+    }
+
+    std.sys.Stdio.eprintln("searching ${total} change(s)")
+    let causes: Vec<Vec<u64>> = []
+    let remaining = everything(total)
+    let rest_outcome: Outcome = .Fail
+    while rest_outcome == .Fail {
+        let cause = ddmin(mut search, remaining.clone())?
+        remaining = without(remaining, cause)
+        causes.push(move cause)
+        rest_outcome = if remaining.is_empty() { .Pass } else { outcome_of(mut search, remaining)? }
+    }
+
+    std.sys.Stdio.eprintln("checking the answer again")
+    for cause in causes {
+        let again = run_trial(mut search, cause)?
+        if classify(again, search.red, match_text) != .Fail {
+            return Investigation { verdict: .Flaky, trials: search.runs }
+        }
+    }
+    if rest_outcome == .Pass {
+        let again = run_trial(mut search, remaining)?
+        if classify(again, search.red, match_text) != .Pass {
+            return Investigation { verdict: .Flaky, trials: search.runs }
+        }
+    }
+    Investigation {
+        verdict: .Found,
+        causes: move causes,
+        trials: search.runs,
+        confirmed: rest_outcome == .Pass,
+        unclear: search.unclear,
+    }
+}

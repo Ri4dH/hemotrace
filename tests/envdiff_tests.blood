@@ -1,0 +1,96 @@
+namespace hemotrace
+
+fn pair(name: str, value: str) -> (str, str) {
+    (name.clone(), value.clone())
+}
+
+test "secret looking names and values are never recorded" {
+    let vars: Vec<(str, str)> = [
+        pair("OPENAI_API_KEY", "sk-live-123"),
+        pair("GH_TOKEN", "abc"),
+        pair("db_password", "hunter2"),
+        pair("DATABASE_URL", "postgres://app:hunter2@localhost/db"),
+        pair("INNOCENT", "ghp_0123456789"),
+        pair("PLAIN_URL", "https://example.com/a@b"),
+    ]
+    let recorded = record_env(vars)
+    assert recorded.len() == 6
+    for v in recorded {
+        if v.name == "PLAIN_URL" {
+            assert !v.secret
+        } else {
+            assert v.secret
+            assert v.value.is_empty()
+        }
+    }
+    let stored = std.json.encode(recorded)
+    assert !stored.contains("hunter2")
+    assert !stored.contains("sk-live")
+}
+
+test "session noise is ignored and names are sorted" {
+    let vars: Vec<(str, str)> = [
+        pair("ZED", "1"),
+        pair("PWD", "/x"),
+        pair("SHLVL", "2"),
+        pair("TERM_SESSION_ID", "s"),
+        pair("ALPHA", "1"),
+        pair("TERM", "xterm"),
+    ]
+    let recorded = record_env(vars)
+    assert recorded.len() == 3
+    assert recorded[0].name == "ALPHA"
+    assert recorded[1].name == "TERM"
+    assert recorded[2].name == "ZED"
+}
+
+test "added, removed and changed variables are changes" {
+    let green = record_env([pair("SAME", "1"), pair("GONE", "g"), pair("MOVED", "old")])
+    let red = record_env([pair("SAME", "1"), pair("NEW", ""), pair("MOVED", "new")])
+    let changes = env_changes(green, red)
+    assert changes.len() == 3
+    assert changes[0].name == "MOVED"
+    assert changes[0].before == .Some("old")
+    assert changes[0].after == .Some("new")
+    assert changes[1].name == "NEW"
+    assert changes[1].before == .None
+    assert changes[1].after == .Some("")
+    assert changes[2].name == "GONE"
+    assert changes[2].after == .None
+}
+
+test "a removed secret is reported, not searched" {
+    let green = record_env([pair("API_KEY", "v")])
+    let red: Vec<EnvVar> = []
+    assert env_changes(green, red).len() == 0
+    assert lost_secrets(green, red) == ["API_KEY"]
+}
+
+test "an added secret can still be left out" {
+    let green: Vec<EnvVar> = []
+    let red = record_env([pair("API_KEY", "v")])
+    let changes = env_changes(green, red)
+    assert changes.len() == 1
+    assert changes[0].secret
+    assert changes[0].after == .None
+}
+
+test "probes start from the environment of the failing run" {
+    let red = record_env([pair("MODE", "red"), pair("ONLY_RED", "1"), pair("API_KEY", "v")])
+    let now: Vec<(str, str)> = [
+        pair("MODE", "now"),
+        pair("ONLY_NOW", "1"),
+        pair("API_KEY", "current"),
+        pair("OTHER_TOKEN", "t"),
+        pair("SHLVL", "3"),
+    ]
+    let base = recorded_env(now, red)
+    assert base.len() == 5
+    assert env_value(base, "MODE") == .Some("red")
+    assert env_value(base, "ONLY_RED") == .Some("1")
+    assert env_value(base, "ONLY_NOW") == .None
+    // Secrets and shell noise are never stored, so the current ones stay.
+    assert env_value(base, "API_KEY") == .Some("current")
+    assert env_value(base, "OTHER_TOKEN") == .Some("t")
+    assert env_value(base, "SHLVL") == .Some("3")
+}

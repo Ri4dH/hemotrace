@@ -1,0 +1,171 @@
+namespace hemotrace
+
+/// An installed Python package.
+@derive(std.Json)
+pub struct Dist {
+    name: str,
+    version: str,
+    /// Installed from a local path or URL, or in place. An index may hold
+    /// something else under that name, so it is never fetched from one.
+    local: bool,
+}
+
+/// Lists what the interpreter would import, first match on `sys.path` winning.
+fn listing_script() -> str {
+    r#"import importlib.metadata as m
+seen = set()
+for d in m.distributions():
+    name = (d.metadata["Name"] or "").lower().replace("_", "-").replace(".", "-")
+    if not name or name in seen:
+        continue
+    seen.add(name)
+    mark = ""
+    try:
+        where = str(d.locate_file(""))
+        outside = "site-packages" not in where and "dist-packages" not in where
+        if outside or d.read_text("direct_url.json") is not None:
+            mark = " local"
+    except Exception:
+        mark = " local"
+    print(name + "==" + d.version + mark)
+"#
+}
+
+/// A package name or version that pip cannot read as an option, path or URL.
+pub fn safe_word(text: str) -> bool {
+    if text.is_empty() || text.starts_with("-") || text.starts_with(".") { return false }
+    for i in 0..text.len() {
+        // Letters, digits and . _ - + !
+        let b = text.byte(i)
+        let punctuation = b == 46u8 || b == 95u8 || b == 45u8 || b == 43u8 || b == 33u8
+        let lower = b >= 97u8 && b <= 122u8
+        let upper = b >= 65u8 && b <= 90u8
+        let digit = b >= 48u8 && b <= 57u8
+        let fine = punctuation || lower || upper || digit
+        if !fine { return false }
+    }
+    true
+}
+
+pub fn parse_listing(text: str) -> Vec<Dist> {
+    let out: Vec<Dist> = []
+    for line in text.split("\n") {
+        let words = line.trim().split(" ")
+        let parts = words[0].split("==")
+        if parts.len() != 2 || !safe_word(parts[0]) || !safe_word(parts[1]) { continue }
+        out.push(Dist {
+            name: parts[0].clone(),
+            version: parts[1].clone(),
+            local: words.len() > 1,
+        })
+    }
+    out.sort_by { (a: Dist, b: Dist) -> Ordering => a.name.cmp(b.name) }
+    out
+}
+
+pub fn version_of(dists: Vec<Dist>, name: str) -> Option<str> {
+    for dist in dists {
+        if dist.name == name { return .Some(dist.version.clone()) }
+    }
+    .None
+}
+
+fn is_local(dists: Vec<Dist>, name: str) -> bool {
+    for dist in dists {
+        if dist.name == name { return dist.local }
+    }
+    false
+}
+
+/// Local packages whose version moved, which the search leaves alone.
+pub fn local_changes(green: Vec<Dist>, red: Vec<Dist>) -> Vec<str> {
+    let out: Vec<str> = []
+    for was in green {
+        if !was.local && !is_local(red, was.name) { continue }
+        if version_of(red, was.name) != .Some(was.version.clone()) { out.push(was.name.clone()) }
+    }
+    out
+}
+
+/// Upgrades, downgrades and removals. An added package cannot be hidden from
+/// the interpreter, so it is not a change the search can undo.
+pub fn dist_changes(green: Vec<Dist>, red: Vec<Dist>) -> Vec<Change> {
+    let out: Vec<Change> = []
+    for was in green {
+        if was.local || is_local(red, was.name) { continue }
+        let now = version_of(red, was.name)
+        if now is .Some(version) {
+            if version == was.version { continue }
+        }
+        out.push(Change {
+            kind: .Package,
+            name: was.name.clone(),
+            before: .Some(was.version.clone()),
+            after: now,
+        })
+    }
+    out
+}
+
+pub fn added_dists(green: Vec<Dist>, red: Vec<Dist>) -> Vec<str> {
+    let out: Vec<str> = []
+    for now in red {
+        if version_of(green, now.name).is_none() { out.push(now.name.clone()) }
+    }
+    out
+}
+
+fn looks_python(root: str, argv: Vec<str>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let program = argv[0].split("/")
+    let name = program[program.len() - 1].clone()
+    if name.starts_with("python") || name == "pytest" { return true }
+    for marker in ["requirements.txt", "pyproject.toml", "setup.py"] {
+        if std.sys.Fs.exists(std.path.join(root, marker))? { return true }
+    }
+    false
+}
+
+/// The interpreter whose packages matter for this command, or "" for none.
+pub fn python_for(root: str, dir: str, argv: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Env.var("VIRTUAL_ENV") is .Some(venv) {
+        return std.path.join(venv, "bin/python")
+    }
+    for base in [dir.clone(), root.clone()] {
+        let local = std.path.join(base, ".venv/bin/python")
+        if std.sys.Fs.exists(local)? { return local }
+    }
+    if looks_python(root, argv)? { return "python3" }
+    ""
+}
+
+pub fn list_dists(python: str) -> Vec<Dist> needs { std.sys.Process } fails { std.sys.IoError, Trouble } {
+    let argv: Vec<str> = [python.clone(), "-c", listing_script()]
+    // Run from "/" so that no file in the project can shadow a standard module.
+    let ran = capture(argv, "/", .None, 60_000_000_000)?
+    if ran.code != 0 {
+        fail Trouble { message: "could not list packages with $python: ${ran.err.trim()}" }
+    }
+    parse_listing(ran.out)
+}
+
+/// A directory holding only `name` at `version`, installed once into `cache`.
+pub fn overlay(python: str, cache: str, name: str, version: str, watcher: std.sys.SignalWatcher) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Signals } fails { std.sys.IoError, Trouble } {
+    if !safe_word(name) || !safe_word(version) {
+        fail Trouble { message: "refusing to install an oddly named package" }
+    }
+    let target = std.path.join(cache, "$name-$version")
+    if std.sys.Fs.exists(target)? { return target }
+    std.sys.Fs.make_dir_all(cache)?
+    let requirement = "$name==$version"
+    let argv: Vec<str> = [
+        python.clone(), "-m", "pip", "install", "--quiet",
+        "--no-deps", "--disable-pip-version-check", "--target",
+        target.clone(), requirement.clone(),
+    ]
+    let ran = run_stoppable(argv, cache, .None, 600_000_000_000, watcher)?
+    if ran.code != 0 {
+        let _ = try std.sys.Fs.remove_tree(target)
+        fail Trouble { message: "pip could not install $requirement: ${ran.err.trim()}" }
+    }
+    target
+}

@@ -1,0 +1,69 @@
+namespace hemotrace
+
+fn close_temp(move dir: std.r#test.TempDir) needs { std.sys.Fs } {
+    let _ = try std.r#test.TempDir.close(move dir)
+}
+
+fn snap(tree: str) -> Snapshot {
+    Snapshot {
+        tree: tree.clone(),
+        env: record_env([("API_KEY", "hunter2"), ("MODE", "x")]),
+        dists: parse_listing("a==1\n"),
+        stamps: [],
+        python: "python3",
+        at_ms: 5,
+        took_ms: 7,
+        code: 0,
+        alias: "",
+    }
+}
+
+test "the key depends on the folder and every argument" {
+    let one: Vec<str> = ["pytest", "-q"]
+    let joined: Vec<str> = ["pytest -q"]
+    assert command_key("", one) == command_key("", one)
+    assert command_key("", one) != command_key("api/", one)
+    assert command_key("", one) != command_key("", joined)
+    assert command_key("", one).len() == 16
+}
+
+test "a record survives a round trip without secrets" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hemotrace-test-")?
+        let state = std.path.join(dir.path(), "state")
+        defer close_temp(move dir)
+        let argv: Vec<str> = ["pytest"]
+        let record = Record { cwd: "", argv: argv, redacted: false, green: .Some(snap("abc")), red: .None }
+        save_record(state, "k", record)?
+        let back = load_record(state, "k")?
+        assert back.is_some()
+        let loaded = back.unwrap_or(Record { cwd: "", argv: [], redacted: false, green: .None, red: .None })
+        assert loaded.argv == ["pytest"]
+        if loaded.green is .Some(green) {
+            assert green.tree == "abc"
+            assert green.env.len() == 2
+        } else {
+            assert false
+        }
+        let text = std.sys.Fs.read_text(record_path(state, "k"))?
+        assert !text.contains("hunter2")
+        let mode = std.sys.Fs.stat(record_path(state, "k"))?.mode
+        assert mode.to_u64() % 512 == 384
+        assert load_record(state, "missing")?.is_none()
+    }
+}
+
+test "the log keeps only the newest entries" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hemotrace-test-")?
+        let state = std.path.join(dir.path(), "state")
+        defer close_temp(move dir)
+        for i in 0..205 {
+            append_log(state, LogEntry { at_ms: i, code: 0, command: "t", prefix: "" })?
+        }
+        let entries = read_log(state)?
+        assert entries.len() == 200
+        assert entries[0].at_ms == 5
+        assert entries[199].at_ms == 204
+    }
+}

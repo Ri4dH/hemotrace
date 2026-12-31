@@ -1,0 +1,154 @@
+namespace hemotrace
+
+/// A scripted lab. The command fails when every change of some group is picked.
+struct Script {
+    causes: Vec<Vec<u64>>,
+    /// The command fails even with nothing picked.
+    green_fails: bool = false,
+    /// Picking `need.0` without `need.1` breaks the build.
+    needs_partner: Vec<(u64, u64)> = [],
+}
+
+fn has_all(picked: Vec<u64>, group: Vec<u64>) -> bool {
+    for id in group {
+        if !picked.contains(id) { return false }
+    }
+    true
+}
+
+fn scripted(script: Script, picked: Vec<u64>) -> Trial {
+    if script.green_fails { return Trial { code: 1, output: "boom" } }
+    for pair in script.needs_partner {
+        if picked.contains(pair.0) && !picked.contains(pair.1) {
+            return Trial { code: 1, output: "SyntaxError: half applied" }
+        }
+    }
+    for group in script.causes {
+        if has_all(picked, group) { return Trial { code: 1, output: "assert failed" } }
+    }
+    Trial { code: 0, output: "ok" }
+}
+
+layer Lab.Scripted(move script: Script): Lab {
+    fn trial(picked: Vec<u64>) -> Trial fails { std.sys.IoError, Trouble } {
+        scripted(script, picked)
+    }
+}
+
+/// Fails on odd-numbered runs only, whatever is picked.
+layer Lab.Coin: Lab needs { std.sys.Fs } {
+    fn trial(picked: Vec<u64>) -> Trial fails { std.sys.IoError, Trouble } {
+        let heads = std.sys.Fs.exists("coin")?
+        if heads {
+            std.sys.Fs.remove("coin")?
+            Trial { code: 0, output: "ok" }
+        } else {
+            std.sys.write_text("coin", "1")?
+            Trial { code: 1, output: "assert failed" }
+        }
+    }
+}
+
+test "one culprit among twenty" {
+    provide { std.sys.Stdio.Null, Lab.Scripted(Script { causes: [[13]] }) } {
+        let found = investigate(20, "", 1)?
+        assert found.verdict == .Found
+        assert found.causes.len() == 1
+        assert found.causes[0] == [13]
+        assert found.confirmed
+        assert found.trials < 20
+    }
+}
+
+test "two changes that fail only together" {
+    provide { std.sys.Stdio.Null, Lab.Scripted(Script { causes: [[2, 11]] }) } {
+        let found = investigate(16, "", 1)?
+        assert found.verdict == .Found
+        assert found.causes.len() == 1
+        assert found.causes[0] == [2, 11]
+    }
+}
+
+test "two independent causes are both reported" {
+    provide { std.sys.Stdio.Null, Lab.Scripted(Script { causes: [[1], [6]] }) } {
+        let found = investigate(8, "", 1)?
+        assert found.verdict == .Found
+        assert found.causes.len() == 2
+        assert found.confirmed
+    }
+}
+
+test "a half applied change is not mistaken for the cause" {
+    let script = Script { causes: [[5]], needs_partner: [(0, 1)] }
+    provide { std.sys.Stdio.Null, Lab.Scripted(move script) } {
+        let found = investigate(8, "", 1)?
+        assert found.verdict == .Found
+        assert found.causes[0] == [5]
+    }
+}
+
+test "a cause outside what was recorded names nothing" {
+    let script = Script { causes: [], green_fails: true }
+    provide { std.sys.Stdio.Null, Lab.Scripted(move script) } {
+        let found = investigate(8, "", 1)?
+        assert found.verdict == .NotCaptured
+        assert found.causes.len() == 0
+    }
+}
+
+test "a failing state that passes in a clean copy names nothing" {
+    provide { std.sys.Stdio.Null, Lab.Scripted(Script { causes: [] }) } {
+        let found = investigate(8, "", 1)?
+        assert found.verdict == .NotReproduced
+        assert found.causes.len() == 0
+    }
+}
+
+test "a flaky command names nothing" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, Lab.Coin } {
+        let found = investigate(8, "", 1)?
+        assert found.verdict == .Flaky
+        assert found.causes.len() == 0
+    }
+}
+
+test "no changes means nothing to search" {
+    provide { std.sys.Stdio.Null, Lab.Scripted(Script { causes: [] }) } {
+        let found = investigate(0, "", 1)?
+        assert found.verdict == .Nothing
+        assert found.trials == 0
+    }
+}
+
+test "classify needs the same failure" {
+    let red = Trial { code: 1, output: "assert failed" }
+    assert classify(Trial { code: 0, output: "" }, red, "") == .Pass
+    assert classify(Trial { code: 1, output: "assert failed" }, red, "") == .Fail
+    assert classify(Trial { code: 2, output: "assert failed" }, red, "") == .Unresolved
+    assert classify(Trial { code: 1, output: "ModuleNotFoundError: x" }, red, "") == .Unresolved
+    assert classify(Trial { code: 1, output: "other" }, red, "assert") == .Unresolved
+    assert classify(Trial { code: 1, blocked: true, output: "" }, red, "") == .Unresolved
+}
+
+layer Lab.Unbuildable: Lab {
+    fn trial(picked: Vec<u64>) -> Trial fails { std.sys.IoError, Trouble } {
+        Trial { code: 1, blocked: true, output: "patch does not apply" }
+    }
+}
+
+test "a failing state that cannot be rebuilt is an error, not a cause" {
+    provide { std.sys.Stdio.Null, Lab.Unbuildable } {
+        let found: Option<Investigation> = try investigate(4, "", 1)
+        assert found.is_none()
+    }
+}
+
+test "combinations that could not be judged are counted" {
+    let script = Script { causes: [[0]], needs_partner: [(0, 1)] }
+    provide { std.sys.Stdio.Null, Lab.Scripted(move script) } {
+        let found = investigate(4, "", 1)?
+        assert found.verdict == .Found
+        assert found.causes[0] == [0, 1]
+        assert found.unclear > 0
+    }
+}

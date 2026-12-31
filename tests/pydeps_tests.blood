@@ -1,0 +1,48 @@
+namespace hemotrace
+
+test "reads the package listing" {
+    let dists = parse_listing("werkzeug==3.0.1\nmine==0.1 local\nrubbish\n\n")
+    assert dists.len() == 2
+    assert dists[0].name == "mine"
+    assert dists[0].local
+    assert dists[1].name == "werkzeug"
+    assert dists[1].version == "3.0.1"
+    assert !dists[1].local
+}
+
+test "rejects names that pip could read as something else" {
+    assert safe_word("zope.interface")
+    assert safe_word("2!1.0+local.1")
+    assert !safe_word("")
+    assert !safe_word("-rrequirements")
+    assert !safe_word("a b")
+    assert !safe_word("../x")
+    assert !safe_word("x@http://example.com")
+    assert parse_listing("--index-url==1\nok==1;rm\n").len() == 0
+}
+
+test "upgrades and removals are changes, additions are only noted" {
+    let green = parse_listing("a==1\nb==1\nc==1\n")
+    let red = parse_listing("a==1\nb==2\nd==1\n")
+    let changes = dist_changes(green, red)
+    assert changes.len() == 2
+    assert changes[0].name == "b"
+    assert changes[0].before == .Some("1")
+    assert changes[0].after == .Some("2")
+    assert changes[1].name == "c"
+    assert changes[1].after == .None
+    assert added_dists(green, red) == ["d"]
+}
+
+test "only folders hemotrace named are treated as its own" {
+    assert scratch_owner("hemotrace-123-456") == .Some(123)
+    assert scratch_owner("hemotrace-123") == .None
+    assert scratch_owner("hemotrace-x-456") == .None
+    assert scratch_owner("other-123-456") == .None
+}
+
+test "the time limit covers a slow passing or failing run" {
+    assert probe_limit_ms(10, 10) == 30_000
+    assert probe_limit_ms(20_000, 10) == 100_000
+    assert probe_limit_ms(10, 45_000) == 135_000
+}

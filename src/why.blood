@@ -1,0 +1,120 @@
+namespace hemotrace
+
+fn command_text(argv: Vec<str>) -> str {
+    std.text.join(argv, " ")
+}
+
+/// What the search cannot undo, said plainly.
+fn limits(green: Snapshot, red: Snapshot, now_tree: str) -> Vec<str> needs { std.sys.Env } {
+    let notes: Vec<str> = []
+    if green.stamps != red.stamps {
+        notes.push("an ignored .env file changed (or another secrets file); probes use it as it is now, so it is not searched")
+    }
+    if now_tree != red.tree {
+        notes.push("files changed after the failing run; this explains that run")
+    }
+    if green.python != red.python {
+        notes.push("the Python interpreter changed, so packages were not compared")
+    }
+    let added = added_dists(green.dists, red.dists)
+    if !added.is_empty() && green.python == red.python {
+        notes.push("packages added since the last pass cannot be left out: ${std.text.join(added, ", ")}")
+    }
+    let local = local_changes(green.dists, red.dists)
+    if !local.is_empty() {
+        notes.push("installed from a local path or URL, so not searched: ${std.text.join(local, ", ")}")
+    }
+    let unset: Vec<str> = []
+    for var in red.env {
+        if var.secret && std.sys.Env.var(var.name).is_none() { unset.push(var.name.clone()) }
+    }
+    if !unset.is_empty() {
+        notes.push("not set in this shell and not recorded, so probes run without them: ${std.text.join(unset, ", ")}")
+    }
+    let lost = lost_secrets(green.env, red.env)
+    if !lost.is_empty() {
+        notes.push("removed since the last pass, value not recorded: ${std.text.join(lost, ", ")}")
+    }
+    notes
+}
+
+fn all_changes(repo: Repo, green: Snapshot, red: Snapshot) -> Vec<Change> needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, Trouble } {
+    let changes = code_changes(repo.root, green.tree, red.tree)?
+    for change in env_changes(green.env, red.env) {
+        changes.push(Change { kind: .Env, name: change.name.clone(), before: change.before.clone(), after: change.after.clone(), secret: change.secret })
+    }
+    if green.python == red.python {
+        for change in dist_changes(green.dists, red.dists) {
+            changes.push(Change { kind: .Package, name: change.name.clone(), before: change.before.clone(), after: change.after.clone() })
+        }
+    }
+    changes
+}
+
+/// Searches the differences between the last pass and the last failure.
+pub fn explain(repo: Repo, record: Record, match_text: str) -> Report needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, Trouble } {
+    let green = record.green.clone()
+    let red = record.red.clone()
+    let command = command_text(redact_argv(record.argv))
+    if red.is_none() { fail Trouble { message: "no failing run of \"$command\" is recorded" } }
+    if green.is_none() {
+        fail Trouble { message: "\"$command\" has never passed here; run it with hemotrace while it passes first" }
+    }
+    let good = green.unwrap_or(empty_snapshot())
+    let bad = red.unwrap_or(empty_snapshot())
+    if good.at_ms > bad.at_ms {
+        fail Trouble { message: "the latest run of \"$command\" passed; there is nothing to explain" }
+    }
+
+    let changes = all_changes(repo, good, bad)?
+    let total = changes.len()
+    let before = snapshot_tree(repo)?
+    let notes = limits(good, bad, before)
+    let report = Report {
+        verdict: "nothing",
+        command: command,
+        runs: 0,
+        changes: total,
+        confirmed: false,
+        unclear: 0,
+        causes: [],
+        notes: notes,
+        output: "",
+    }
+    if total == 0 { return report }
+
+    let culprits: Vec<Culprit> = []
+    for change in changes {
+        culprits.push(culprit_of(change))
+    }
+    // Held for the whole search, so an interrupt never skips the cleanup.
+    let hold = watch_interrupts()?
+    defer stop_watching(move hold)
+    let bench = open_bench(repo, record.argv, good, bad, move changes)?
+    let scratch = bench.scratch.clone()
+    defer close_bench(repo.root, scratch)
+    if was_interrupted(hold)? { fail interrupted() }
+    provide { Lab.Worktree(move bench) } {
+        let found = investigate(total, match_text, bad.code)?
+        report.verdict = verdict_word(found.verdict)
+        report.runs = found.trials
+        report.confirmed = found.confirmed
+        report.unclear = found.unclear
+        report.output = tail_of(found.detail, 12)
+        for cause in found.causes {
+            let named: Vec<Culprit> = []
+            for id in cause {
+                named.push(culprits[id].clone())
+            }
+            report.causes.push(move named)
+        }
+    }
+    if snapshot_tree(repo)? != before {
+        report.notes.push("files in your checkout changed during the search: a probe may have written there through a path it holds, or you did")
+    }
+    report
+}
+
+fn empty_snapshot() -> Snapshot {
+    Snapshot { tree: "", env: [], dists: [], stamps: [], python: "", at_ms: 0, took_ms: 0, code: 0, alias: "" }
+}

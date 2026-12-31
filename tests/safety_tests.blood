@@ -1,0 +1,91 @@
+namespace hemotrace
+
+test "a failure with other tests or error types is a different one" {
+    let red = "FAIL: test_add (test_lib.Lib)\nAssertionError: 4 != 3\nFAILED (failures=1)\n"
+    assert failure_marks(red) == ["FAIL: test_add (test_lib.Lib)", "AssertionError"]
+    assert same_failure("FAIL: test_add (test_lib.Lib)\nAssertionError: 9 != 3\n", red)
+    assert !same_failure("ERROR: test_greet (test_lib.Lib)\nAttributeError: no greet\n", red)
+    assert !same_failure("no marks at all", red)
+    assert same_failure("quiet", "also quiet")
+    assert !same_failure("TypeError: x", "quiet")
+}
+
+test "marks are found in the output of common runners" {
+    assert failure_marks("FAILED t.py::test_a - assert 1 == 2") == ["FAILED t.py::test_a"]
+    assert failure_marks("--- FAIL: TestSum (0.01s)") == ["--- FAIL: TestSum"]
+    assert failure_marks("test math::adds ... FAILED") == ["test math::adds ... FAILED"]
+    assert failure_marks("E   AttributeError: nope") == ["AttributeError"]
+}
+
+test "half of two causes counts as the same failure" {
+    let red = Trial { code: 1, output: "FAILED t.py::a\nFAILED t.py::b\n" }
+    assert classify(Trial { code: 1, output: "FAILED t.py::a\n" }, red, "") == .Fail
+    assert classify(Trial { code: 1, output: "FAILED t.py::c\n" }, red, "") == .Unresolved
+}
+
+test "secrets in a command are replaced" {
+    let argv: Vec<str> = ["run", "--password=hunter2", "--token", "abc", "-H", "Authorization: Bearer abc"]
+    let hidden: Vec<str> = ["run", "--password=***", "--token", "***", "-H", "***"]
+    assert redact_argv(argv) == hidden
+    let more: Vec<str> = ["sh", "-c", "API_KEY=abc make", "DB=postgres://u:pw@host/db", "DB_PASS=abc"]
+    let gone: Vec<str> = ["sh", "-c", "***", "***", "DB_PASS=***"]
+    assert redact_argv(more) == gone
+}
+
+test "ordinary commands are stored as typed" {
+    let argv: Vec<str> = ["pytest", "-q", "-k", "login", "-p", "no:cacheprovider", "tests/test_auth.py::test_x"]
+    assert redact_argv(argv) == argv
+    let other: Vec<str> = ["sh", "-c", "python3 -m unittest -q", "--jobs=4", "NODE_ENV=test"]
+    assert redact_argv(other) == other
+}
+
+test "more secret names and values are recognised" {
+    for name in ["DB_PASS", "PGPASS", "SMTP_PASS", "SLACK_WEBHOOK_URL", "MYSQL_PWD"] {
+        assert is_secret(name, "x")
+    }
+    assert is_secret("NOTIFY", "https://hooks.slack.com/services/T/B/x")
+    assert is_secret("CALLBACK", "https://host/path?api_key=x")
+    assert !is_secret("APP_MODE", "strict")
+}
+
+test "git's variables are neither recorded nor handed to probes" {
+    let now: Vec<(str, str)> = [("GIT_INDEX_FILE", ".git/index"), ("HOME", "/h")]
+    assert record_env(now).len() == 1
+    let kept = recorded_env(now, record_env(now))
+    assert env_value(kept, "GIT_INDEX_FILE").is_none()
+    assert env_value(kept, "HOME") == .Some("/h")
+}
+
+test "paths are replaced only where they stand whole" {
+    let maps = longest_first([
+        Remap { from: "/var/p", to: "/t" },
+        Remap { from: "/private/var/p", to: "/t" },
+    ])
+    assert relocate("/private/var/p/a:/var/p", maps) == "/t/a:/t"
+    assert relocate("-I/var/p/inc --out=/var/p", maps) == "-I/t/inc --out=/t"
+    assert relocate("/var/project /var/p.bak /var/p-2", maps) == "/var/project /var/p.bak /var/p-2"
+    assert relocate("/var/p/var/p", maps) == "/t/t"
+}
+
+test "a local package is never a change to install" {
+    let green = parse_listing("mine==0.1 local\nother==1.0\n")
+    let red = parse_listing("mine==0.2 local\nother==2.0\n")
+    let changes = dist_changes(green, red)
+    assert changes.len() == 1
+    assert changes[0].name == "other"
+    assert local_changes(green, red) == ["mine"]
+}
+
+test "a hidden new value is not reported as unset" {
+    let change = Change { kind: .Env, name: "DATABASE_URL", before: .Some("sqlite://"), secret: true }
+    let culprit = culprit_of(change)
+    assert culprit.secret
+}
+
+test "another exit status in the copy stops the search" {
+    provide { std.sys.Stdio.Null, Lab.Scripted(Script { causes: [[0]] }) } {
+        let found = investigate(4, "", 2)?
+        assert found.verdict == .NotReproduced
+        assert found.trials == 1
+    }
+}

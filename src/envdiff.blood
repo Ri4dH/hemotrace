@@ -1,0 +1,163 @@
+namespace hemotrace
+
+@derive(std.Json)
+pub struct EnvVar {
+    name: str,
+    /// Empty when `secret`.
+    value: str,
+    secret: bool,
+}
+
+/// Variables that differ between shells and say nothing about the project.
+fn is_noise(name: str) -> bool {
+    let exact: Vec<str> = [
+        "PWD", "OLDPWD", "SHLVL", "_", "COLUMNS",
+        "LINES", "WINDOWID", "TMUX", "TMUX_PANE",
+        "SHELL_SESSION_ID", "SECURITYSESSIONID", "SSH_AUTH_SOCK",
+        "XPC_SERVICE_NAME", "XPC_FLAGS", "LaunchInstanceID",
+        "__CFBundleIdentifier", "__CF_USER_TEXT_ENCODING",
+    ]
+    if exact.contains(name) { return true }
+    let prefixes: Vec<str> = [
+        "TERM_", "ITERM_", "VSCODE_", "KITTY_",
+        "WEZTERM_", "GHOSTTY_", "CLAUDE_CODE_",
+        "HEMOTRACE_", "BLOOD_PROFILE_", "GIT_",
+    ]
+    for prefix in prefixes {
+        if name.starts_with(prefix) { return true }
+    }
+    false
+}
+
+/// `scheme://user:password@host` carries a password in the value.
+fn has_login_url(value: str) -> bool {
+    let parts = value.split("://")
+    if parts.len() < 2 { return false }
+    let authority = parts[1].split("/")
+    authority[0].contains("@")
+}
+
+/// Values that are secrets whatever they are called.
+pub fn secret_value(value: str) -> bool {
+    let prefixes: Vec<str> = ["sk-", "ghp_", "github_pat_", "AKIA", "xox", "eyJ"]
+    for prefix in prefixes {
+        if value.starts_with(prefix) { return true }
+    }
+    if value.contains("hooks.slack.com/") || value.contains("/api/webhooks/") { return true }
+    if value.contains("-----BEGIN ") { return true }
+    if value.contains("://") {
+        for field in ["token=", "key=", "secret=", "password=", "sig=", "signature="] {
+            if value.contains(field) { return true }
+        }
+    }
+    has_login_url(value)
+}
+
+/// Whether a variable's value must not be written to disk.
+pub fn is_secret(name: str, value: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    let needles: Vec<str> = [
+        "key", "token", "secret", "pass", "pwd", "credential",
+        "auth", "cookie", "private", "dsn", "session", "webhook",
+    ]
+    for needle in needles {
+        if lower.contains(needle) { return true }
+    }
+    secret_value(value)
+}
+
+/// The environment as it may be stored: noise dropped, secrets blanked, sorted.
+pub fn record_env(vars: Vec<(str, str)>) -> Vec<EnvVar> {
+    let out: Vec<EnvVar> = []
+    for entry in vars {
+        if is_noise(entry.0) { continue }
+        let secret = is_secret(entry.0, entry.1)
+        let value = if secret { "" } else { entry.1.clone() }
+        out.push(EnvVar { name: entry.0.clone(), value: value, secret: secret })
+    }
+    out.sort_by { (a: EnvVar, b: EnvVar) -> Ordering => a.name.cmp(b.name) }
+    out
+}
+
+fn find_var(vars: Vec<EnvVar>, name: str) -> Option<u64> {
+    for i in 0..vars.len() {
+        if vars[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Changed and added variables first, then removed ones.
+pub fn env_changes(green: Vec<EnvVar>, red: Vec<EnvVar>) -> Vec<Change> {
+    let out: Vec<Change> = []
+    for now in red {
+        let after: Option<str> = if now.secret { .None } else { .Some(now.value.clone()) }
+        match find_var(green, now.name) {
+            .Some(i) => {
+                // A secret's old value is unknown, so there is nothing to put back.
+                if green[i].secret { continue }
+                if !now.secret && green[i].value == now.value { continue }
+                out.push(Change {
+                    kind: .Env,
+                    name: now.name.clone(),
+                    before: .Some(green[i].value.clone()),
+                    after: after,
+                    secret: now.secret,
+                })
+            }
+            .None => out.push(Change {
+                kind: .Env,
+                name: now.name.clone(),
+                after: after,
+                secret: now.secret,
+            }),
+        }
+    }
+    for was in green {
+        if was.secret || find_var(red, was.name).is_some() { continue }
+        out.push(Change { kind: .Env, name: was.name.clone(), before: .Some(was.value.clone()) })
+    }
+    out
+}
+
+/// Secrets that existed when green and are gone: they cannot be put back.
+pub fn lost_secrets(green: Vec<EnvVar>, red: Vec<EnvVar>) -> Vec<str> {
+    let out: Vec<str> = []
+    for was in green {
+        if was.secret && find_var(red, was.name).is_none() { out.push(was.name.clone()) }
+    }
+    out
+}
+
+pub fn env_value(vars: Vec<(str, str)>, name: str) -> Option<str> {
+    for entry in vars {
+        if entry.0 == name { return .Some(entry.1.clone()) }
+    }
+    .None
+}
+
+/// `now` moved back to the failing run: recorded variables take their recorded
+/// value and later additions go. Secrets and shell noise stay as they are.
+pub fn recorded_env(now: Vec<(str, str)>, red: Vec<EnvVar>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for entry in now {
+        // These point git at the real repository.
+        if entry.0.starts_with("GIT_") { continue }
+        match find_var(red, entry.0) {
+            .Some(i) => {
+                let value = if red[i].secret { entry.1.clone() } else { red[i].value.clone() }
+                out.push((entry.0.clone(), value))
+            }
+            .None => {
+                if is_noise(entry.0) || is_secret(entry.0, entry.1) {
+                    out.push((entry.0.clone(), entry.1.clone()))
+                }
+            }
+        }
+    }
+    for was in red {
+        if !was.secret && env_value(out, was.name).is_none() {
+            out.push((was.name.clone(), was.value.clone()))
+        }
+    }
+    out
+}

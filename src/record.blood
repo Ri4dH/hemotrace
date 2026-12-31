@@ -1,0 +1,154 @@
+namespace hemotrace
+
+/// Runs the command exactly as if typed: same terminal, input and signals.
+fn pass_through(argv: Vec<str>) -> u64 needs { std.sys.Process } fails { std.sys.IoError } {
+    let words: Vec<std.bytes.Bytes> = []
+    for arg in argv {
+        let word = std.bytes.Bytes.new()
+        word.push_str(arg)
+        words.push(word)
+    }
+    let cmd = std.sys.RawCommand.new(move words)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    exit_number(std.sys.run_raw_inherit(cmd, opts)?)
+}
+
+fn ago(then: u64, now: u64) -> str {
+    let seconds = if now > then { (now - then) / 1000 } else { 0 }
+    if seconds < 90 { return "${seconds}s ago" }
+    if seconds < 5400 { return "${seconds / 60} min ago" }
+    if seconds < 172800 { return "${seconds / 3600} h ago" }
+    "${seconds / 86400} days ago"
+}
+
+fn counted(names: Vec<str>) -> str {
+    if names.len() <= 4 { return std.text.join(names, ", ") }
+    let first: Vec<str> = []
+    for i in 0..4 {
+        first.push(names[i].clone())
+    }
+    "${std.text.join(first, ", ")} and ${names.len() - 4} more"
+}
+
+/// One short paragraph on what moved since the command last passed.
+fn since_green(repo: Repo, green: Snapshot, red: Snapshot) -> str needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, Trouble } {
+    let parts: Vec<str> = []
+    let files = changed_paths(repo.root, green.tree, red.tree)?
+    if !files.is_empty() { parts.push("files: ${counted(files)}") }
+    let vars: Vec<str> = []
+    for change in env_changes(green.env, red.env) {
+        vars.push(change.name.clone())
+    }
+    if !vars.is_empty() { parts.push("env: ${counted(vars)}") }
+    if green.python == red.python {
+        let packages: Vec<str> = []
+        for change in dist_changes(green.dists, red.dists) {
+            packages.push(change.name.clone())
+        }
+        if !packages.is_empty() { parts.push("packages: ${counted(packages)}") }
+    } else {
+        parts.push("the Python interpreter")
+    }
+    if green.stamps != red.stamps { parts.push("an ignored .env file (or similar)") }
+    if parts.is_empty() {
+        return "nothing recorded has changed since it passed, so it looks flaky or external"
+    }
+    let out = "changed since it passed ${ago(green.at_ms, red.at_ms)}\n"
+    for part in parts {
+        out.push("  $part\n")
+    }
+    out.push("find the cause with: hemotrace why")
+    out
+}
+
+/// Stores the outcome of one run and says what moved if it failed.
+fn remember(repo: Repo, argv: Vec<str>, move snap: Snapshot) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, Trouble } {
+    let shown = redact_argv(argv)
+    let key = command_key(repo.prefix, shown)
+    let loaded = load_record(repo.state, key)?
+    let record = if loaded is .Some(found) {
+        found.clone()
+    } else {
+        Record { cwd: repo.prefix.clone(), argv: shown.clone(), redacted: shown != argv, green: .None, red: .None }
+    }
+    let entry = LogEntry {
+        at_ms: snap.at_ms,
+        code: snap.code,
+        command: std.text.join(shown, " "),
+        prefix: repo.prefix.clone(),
+    }
+    if snap.code == 0 {
+        keep_tree(repo, "$key/green", snap.tree)?
+        record.green = .Some(move snap)
+    } else {
+        keep_tree(repo, "$key/red", snap.tree)?
+        if record.green is .Some(green) {
+            std.sys.Stdio.eprintln("hemotrace: red. ${since_green(repo, green, snap)?}")
+        } else {
+            std.sys.Stdio.eprintln("hemotrace: red, and no passing run of this command is recorded yet")
+        }
+        record.red = .Some(move snap)
+        write_private(repo.state, std.path.join(repo.state, "last"), key)?
+    }
+    save_record(repo.state, key, record)?
+    append_log(repo.state, move entry)?
+}
+
+fn say_skipped(reason: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("hemotrace: not recording this run: $reason")
+}
+
+/// `hemotrace run`: the command's exit status is returned unchanged, and a
+/// problem with recording never stops the command.
+pub fn record_run(argv: Vec<str>) -> u64 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let repo: Option<Repo> = .None
+    let before: Option<Snapshot> = .None
+    // A command that calls hemotrace itself must not overwrite the records
+    // while it is being probed.
+    if std.sys.Env.var("HEMOTRACE_PROBE").is_none() {
+      try {
+        let found = find_repo()?
+        before = .Some(take_snapshot(found, argv)?)
+        repo = .Some(move found)
+    } catch {
+        std.sys.IoError { path, kind } => say_skipped("$path: $kind"),
+        Trouble { message } => say_skipped(message),
+      }
+    }
+
+    let started = std.sys.Clock.now()
+    let code = try {
+        pass_through(argv)?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("hemotrace: $path: $kind")
+            return 127
+        }
+    }
+    let took = (std.sys.Clock.now() - started) / 1_000_000
+
+    // Ctrl+C says nothing about whether the code works.
+    if code == 130 { return code }
+    if repo is .Some(home) {
+        if before is .Some(start) {
+            let snap = start.clone()
+            snap.code = code
+            snap.took_ms = took
+            try {
+                remember(home, argv, move snap)?
+            } catch {
+                std.sys.IoError { path, kind } => say_skipped("$path: $kind"),
+                Trouble { message } => say_skipped(message),
+                std.Malformed { .. } | std.json.Bad { .. } => say_skipped("a stored record is damaged"),
+            }
+        }
+    }
+    code
+}

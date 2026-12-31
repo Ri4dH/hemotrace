@@ -1,0 +1,148 @@
+namespace hemotrace
+
+fn usage() -> str {
+    "hemotrace finds what turned your tests red.
+
+  hemotrace run -- <command>     run it and remember whether it passed
+  hemotrace why [-- <command>]   name the change that made it fail
+      --match <text>             only count failures whose output has <text>
+      --json                     print the answer as JSON
+  hemotrace log [--json]         past runs
+
+Exit status: `run` returns the command's own. `why` returns 0 when it names a
+cause, 3 when it cannot, and 1 on an error.
+"
+}
+
+/// The options of one invocation; everything after `--` is the command.
+struct Options {
+    command: Vec<str>,
+    match_text: str,
+    json: bool,
+}
+
+fn options(args: Vec<str>) -> Options fails { Trouble } {
+    let out = Options { command: [], match_text: "", json: false }
+    loop (i: u64 = 1) {
+        if i >= args.len() { break }
+        if args[i] == "--" {
+            for j in i + 1..args.len() {
+                out.command.push(args[j].clone())
+            }
+            break
+        }
+        if args[i] == "--json" {
+            out.json = true
+        } else if args[i] == "--match" {
+            if i + 1 >= args.len() { fail Trouble { message: "--match needs a text" } }
+            out.match_text = args[i + 1].clone()
+            continue(i + 2)
+        } else if args[0] == "run" {
+            // `run pytest -q` works without the `--`.
+            for j in i..args.len() {
+                out.command.push(args[j].clone())
+            }
+            break
+        } else {
+            fail Trouble { message: "unknown option ${args[i]}" }
+        }
+        continue(i + 1)
+    }
+    out
+}
+
+/// The command to run and its record: the one named on the command line, or
+/// else the last one that failed.
+fn chosen_record(repo: Repo, command: Vec<str>) -> Record needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, Trouble } {
+    let key = if command.is_empty() {
+        let last = read_or_none(std.path.join(repo.state, "last"))?
+        if last.is_none() {
+            fail Trouble { message: "no failing run is recorded here; use hemotrace run first" }
+        }
+        last.unwrap_or("")
+    } else {
+        command_key(repo.prefix, redact_argv(command))
+    }
+    let found = load_record(repo.state, key)?
+    if found.is_none() {
+        fail Trouble { message: "that command has not been run with hemotrace in this folder" }
+    }
+    let record = found.unwrap_or(Record { cwd: "", argv: [], redacted: false, green: .None, red: .None })
+    if !command.is_empty() {
+        record.argv = command.clone()
+    } else if record.redacted {
+        fail Trouble { message: "the failing command held a secret, which was not stored; give it again: hemotrace why -- ${std.text.join(record.argv, " ")}" }
+    }
+    record
+}
+
+fn why_command(chosen: Options) -> u64 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, std.Malformed, std.json.Bad, Trouble } {
+    let repo = find_repo()?
+    let record = chosen_record(repo, chosen.command)?
+    // Probes run from the folder the command was recorded in.
+    repo.prefix = record.cwd.clone()
+    let report = explain(repo, record, chosen.match_text)?
+    let text = if chosen.json { std.json.encode(report) } else { render(report) }
+    if chosen.json { text.push("\n") }
+    std.sys.Stdio.write_out(text)?
+    if report.verdict == "found" { 0 } else { 3 }
+}
+
+fn log_command(json: bool) -> u64 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, Trouble } {
+    let repo = find_repo()?
+    let entries = read_log(repo.state)?
+    let out = ""
+    if json {
+        out.push(std.json.encode(entries))
+        out.push("\n")
+    } else {
+        for entry in entries {
+            let result = if entry.code == 0 { "pass" } else { "fail(${entry.code})" }
+            let at = std.time.Timestamp { ns: entry.at_ms.to_i64() * 1_000_000 }
+            out.push("${std.time.format_rfc3339(at)}  $result  ${entry.prefix}${entry.command}\n")
+        }
+    }
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+fn dispatch(args: Vec<str>) -> u64 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, std.Malformed, std.json.Bad, Trouble } {
+    let verb = if args.is_empty() { "help" } else { args[0].clone() }
+    if verb == "run" {
+        let chosen = options(args)?
+        if chosen.command.is_empty() { fail Trouble { message: "run needs a command" } }
+        return record_run(chosen.command)
+    }
+    if verb == "why" { return why_command(options(args)?)? }
+    if verb == "log" { return log_command(options(args)?.json)? }
+    if verb == "--version" {
+        std.sys.Stdio.write_out("hemotrace 0.1.0\n")?
+        return 0
+    }
+    if verb != "help" && verb != "--help" && verb != "-h" {
+        fail Trouble { message: "unknown command $verb; see hemotrace help" }
+    }
+    std.sys.Stdio.write_out(usage())?
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.sys.Host } {
+        try {
+            dispatch(std.os.args())?.to_u8()
+        } catch {
+            Trouble { message, exit } => {
+                std.sys.Stdio.eprintln("hemotrace: $message")
+                exit.to_u8()
+            }
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("hemotrace: $path: $kind")
+                1
+            }
+            std.Malformed { .. } | std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("hemotrace: a stored record is damaged; delete .git/hemotrace")
+                1
+            }
+        }
+    }
+}

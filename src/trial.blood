@@ -1,0 +1,184 @@
+namespace hemotrace
+
+/// Puts the scratch worktree back to the green state, ignored files included,
+/// and renews any copied folder the last experiment wrote into.
+fn reset(bench: Bench) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, Trouble } {
+    let hard: Vec<str> = ["reset", "--quiet", "--hard", bench.commit.clone()]
+    let _ = git(bench.tree_dir, hard)?
+    let clean: Vec<str> = ["clean", "-fdxq"]
+    for folder in bench.folders {
+        let inside = "${bench.tree_dir}/"
+        if folder.copy.starts_with(inside) {
+            clean.push("-e")
+            clean.push("/${folder.copy[inside.len()..folder.copy.len()]}")
+        }
+    }
+    let _ = git(bench.tree_dir, clean)?
+    for folder in bench.folders {
+        if was_written(folder)? { make_copy(folder, bench.maps)? }
+    }
+    for file in bench.files {
+        if read_if_text(file.from)? is .Some(text) {
+            write_private(bench.tree_dir, file.to, text)?
+        }
+    }
+}
+
+/// The patch for the picked hunks, grouped by file.
+fn picked_patch(changes: Vec<Change>, picked: Vec<u64>) -> str {
+    let patch = ""
+    let path = ""
+    let header = ""
+    let hunks: Vec<Hunk> = []
+    for i in 0..changes.len() {
+        if changes[i].kind != .Code || !picked.contains(i) { continue }
+        if changes[i].name != path {
+            if !hunks.is_empty() { patch.push(build_patch(header, hunks)) }
+            hunks = []
+            path = changes[i].name.clone()
+            header = changes[i].header.clone()
+        }
+        if changes[i].hunk is .Some(hunk) { hunks.push(hunk.clone()) }
+    }
+    if !hunks.is_empty() { patch.push(build_patch(header, hunks)) }
+    patch
+}
+
+/// Applies the picked file and code changes. Returns why it could not.
+fn apply_files(bench: Bench, picked: Vec<u64>) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, Trouble } {
+    // Deletions come first, so a file can give way to a folder of that name.
+    for i in 0..bench.changes.len() {
+        if bench.changes[i].kind != .File || !picked.contains(i) { continue }
+        if bench.changes[i].after.is_none() {
+            discard(std.path.join(bench.tree_dir, bench.changes[i].name))
+        }
+    }
+    for i in 0..bench.changes.len() {
+        if bench.changes[i].kind != .File || !picked.contains(i) { continue }
+        if bench.changes[i].after.is_some() {
+            let path = bench.changes[i].name.clone()
+            let take: Vec<str> = ["checkout", "--quiet", bench.red_tree.clone(), "--", path]
+            git(bench.tree_dir, take)?
+        }
+    }
+    let patch = picked_patch(bench.changes, picked)
+    if patch.is_empty() { return .None }
+    let file = std.path.join(bench.scratch, "picked.patch")
+    std.sys.write_text(file, patch)?
+    try {
+        let apply: Vec<str> = ["apply", "--whitespace=nowarn", file.clone()]
+        git(bench.tree_dir, apply)?
+        .None
+    } catch {
+        Trouble { message } => .Some(message.clone()),
+        _ => ?,
+    }
+}
+
+fn set_var(mut vars: Vec<(str, str)>, name: str, value: Option<str>) {
+    let kept: Vec<(str, str)> = []
+    for entry in vars {
+        if entry.0 != name { kept.push((entry.0.clone(), entry.1.clone())) }
+    }
+    if value is .Some(text) { kept.push((name.clone(), text.clone())) }
+    vars = kept
+}
+
+/// Whether the interpreter in use is one of the private copies, whose `.pth`
+/// files already point into the experiment.
+fn runs_copied_python(bench: Bench) -> bool {
+    let moved = relocate(bench.python, bench.maps)
+    for folder in bench.folders {
+        if moved.starts_with("${folder.copy}/") { return true }
+    }
+    false
+}
+
+/// The environment for one experiment: the current one, with each recorded
+/// variable set to its red value when picked and its green value when not, and
+/// every path of the user's pointing at its stand-in.
+fn probe_env(bench: Bench, picked: Vec<u64>, watcher: std.sys.SignalWatcher) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Signals } fails { std.sys.IoError, Trouble } {
+    let vars = recorded_env(std.sys.Env.vars(), bench.red_env)
+    for i in 0..bench.changes.len() {
+        if bench.changes[i].kind != .Env { continue }
+        let chosen = picked.contains(i)
+        if chosen && bench.changes[i].secret { continue }
+        let value = if chosen { bench.changes[i].after.clone() } else { bench.changes[i].before.clone() }
+        set_var(mut vars, bench.changes[i].name, value)
+    }
+
+    let search: Vec<str> = []
+    for part in env_value(vars, "PYTHONPATH").unwrap_or("").split(":") {
+        if !part.is_empty() { search.push(part.clone()) }
+    }
+    // A project installed in place outside the copies would be imported from
+    // the real folder.
+    let in_place = false
+    for dist in bench.installed {
+        if dist.local { in_place = true }
+    }
+    if in_place && !runs_copied_python(bench) {
+        search.push(bench.tree_dir.clone())
+        search.push(std.path.join(bench.tree_dir, "src"))
+    }
+    // Older or newer packages shadow the installed ones without changing them.
+    let cache = std.path.join(bench.scratch, "packages")
+    for i in 0..bench.changes.len() {
+        if bench.changes[i].kind != .Package { continue }
+        let want = if picked.contains(i) { bench.changes[i].after.clone() } else { bench.changes[i].before.clone() }
+        if want is .Some(version) {
+            let have = version_of(bench.installed, bench.changes[i].name)
+            if have != .Some(version.clone()) {
+                search.push(overlay(bench.python, cache, bench.changes[i].name, version, watcher)?)
+            }
+        }
+    }
+    if !search.is_empty() {
+        set_var(mut vars, "PYTHONPATH", .Some(std.text.join(search, ":")))
+    }
+    set_var(mut vars, "PYTHONDONTWRITEBYTECODE", .Some("1"))
+    set_var(mut vars, "HEMOTRACE_PROBE", .Some("1"))
+    set_var(mut vars, "PWD", .Some(std.path.join(bench.tree_dir, bench.prefix)))
+    set_var(mut vars, "OLDPWD", .None)
+
+    let out: Vec<str> = []
+    for entry in vars {
+        out.push("${entry.0}=${relocate(entry.1, bench.maps)}")
+    }
+    out
+}
+
+fn run_probe(bench: Bench, picked: Vec<u64>) -> Trial needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Signals } fails { std.sys.IoError, Trouble } {
+    // Opened first, so that Ctrl+C during the setup below is seen too.
+    let watcher = watch_interrupts()?
+    defer stop_watching(move watcher)
+    reset(bench)?
+    if apply_files(bench, picked)? is .Some(reason) {
+        return Trial { code: 1, blocked: true, output: reason.clone() }
+    }
+    let env = probe_env(bench, picked, watcher)?
+    let argv: Vec<str> = []
+    for word in bench.argv {
+        argv.push(relocate(word, bench.maps))
+    }
+    let dir = std.path.join(bench.tree_dir, bench.prefix)
+    std.sys.Fs.make_dir_all(dir)?
+    try {
+        let ran = run_stoppable(argv, dir, .Some(move env), bench.timeout_ns, watcher)?
+        let output = ran.out.clone()
+        output.push(ran.err)
+        Trial { code: ran.code, timed_out: ran.timed_out, output: output }
+    } catch {
+        // A timeout has already killed the command and its children.
+        std.sys.IoError { kind: .TimedOut, .. } => Trial { code: 124, timed_out: true, output: "timed out" },
+        std.sys.IoError { path, kind } => Trial { code: 127, output: "cannot run $path: $kind" },
+        _ => ?,
+    }
+}
+
+/// The real lab: experiments run in a scratch git worktree.
+pub layer Lab.Worktree(move bench: Bench): Lab needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Signals } {
+    fn trial(picked: Vec<u64>) -> Trial fails { std.sys.IoError, Trouble } {
+        run_probe(bench, picked)?
+    }
+}
